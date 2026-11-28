@@ -713,6 +713,51 @@ test('Q2 omitted percent is accepted ONLY for a tagged entry with a valid revisi
   // no broad fallback: the validators contain no `// 0` conversion of percent
   for (const f of ['a0-deploy.sh', 'a0-smoke.sh', 'a0-prepare.sh']) assert.doesNotMatch(fs.readFileSync(path.join(S, f), 'utf8').split('\n').filter((l) => /traffic/.test(l) && !/^serving\(\)/.test(l) && !/^ *#/.test(l) && !/select\(\(\.percent \/\/ 0\) > 0\)/.test(l)).join('\n'), /percent\)? *\/\/ *0\)? *==/, f);
 });
+
+// ======== Live bridge container compatibility: a single container with NO `name` key (founder preflight on 40e30388; Cloud Run's v1 reference makes the container name optional) ========
+const unnamedBoth = { svc: (S) => { delete S.spec.template.spec.containers[0].name; }, rev: (R) => { delete R.spec.containers[0].name; } };
+const codesOf = (r) => { const m = (r.stderr + r.stdout).match(/conditions=\[([A-Z0-9_@.,]*)\]/); return m ? m[1].split(',') : []; };
+test('R1 a single unnamed container (the founder\'s live shape: one container, no name key, 24 template env entries, no duplicates) is accepted consistently by validation, comparison, fingerprinting and every service/revision read', { skip: !haveTools || !have('curl') }, () => {
+  const b = bridgeWorld(unnamedBoth); const tj = JSON.parse(fs.readFileSync(path.join(b.w.d, 'svc-bizgenie-studio-bridge-staging.json'), 'utf8')); assert.strictEqual(tj.spec.template.spec.containers[0].env.length, 24); assert.ok(!('name' in tj.spec.template.spec.containers[0]));
+  const r = b.run(); assert.strictEqual(r.status, 0, out(r)); assert.match(b.w.calls(), /run deploy bizgenie-studio/); assert.doesNotMatch(out(r), /container-name\(/, 'identical absence is not a difference');
+  const again = b.run(); assert.strictEqual(again.status, 0, out(again)); assert.match(out(again), /ADOPTING/);
+  const c = bridgeWorld(unnamedBoth); const chk = c.w.run('a0-deploy.sh', ['check-templates'], { EV_RECONCILIATION: EVR, EV_BRIDGE_RECONCILIATION: BEV }); assert.doesNotMatch(out(chk), /metadata rejected|could not read/, out(chk)); assert.match(out(chk), /approved bridge reconciliation/);
+  const d = bridgeWorld(unnamedBoth); const dg = d.w.run('a0-deploy.sh', ['diagnose-bridge'], {}); assert.strictEqual(dg.status, 0, out(dg)); assert.match(out(dg), /template container names: \(unnamed\)/);
+  const s = readyToShift(); for (const f of [path.join(s.w.d, 'svc-bizgenie-studio-bridge-staging.json')]) { const j = JSON.parse(fs.readFileSync(f, 'utf8')); delete j.spec.template.spec.containers[0].name; fs.writeFileSync(f, JSON.stringify(j)); } const rf = path.join(s.w.d, `rev-${NEWB}.json`); const rj = JSON.parse(fs.readFileSync(rf, 'utf8')); delete rj.spec.containers[0].name; fs.writeFileSync(rf, JSON.stringify(rj)); const bf = path.join(s.w.d, `rev-${BB}.json`); const bj = JSON.parse(fs.readFileSync(bf, 'utf8')); delete bj.spec.containers[0].name; fs.writeFileSync(bf, JSON.stringify(bj));
+  assert.match(s.r().stderr + '', /^(?![\s\S]*metadata rejected)/, 'the shift reads unnamed containers');
+  const api = world({ svcEnv: [ENVSTG, ISO()], revEnv: [ENVSTG, ISO()] }); for (const [f, fn] of [['svc-bizgenie-api-staging.json', (j) => delete j.spec.template.spec.containers[0].name], [`rev-${BA}.json`, (j) => delete j.spec.containers[0].name]]) { const p = path.join(api.d, f); const j = JSON.parse(fs.readFileSync(p, 'utf8')); fn(j); fs.writeFileSync(p, JSON.stringify(j)); }
+  const ra = api.run('a0-deploy.sh', ['api'], { API_REF: APIREF, EV_RECONCILIATION: EVR }); assert.strictEqual(ra.status, 0, out(ra));
+});
+test('R2 named vs unnamed is a container-name difference needing the distinct bridge approval; it is never silently equal', { skip: !haveTools }, () => {
+  const namedTemplate = { svc: (S) => { S.spec.template.spec.containers[0].name = 'bridge'; }, rev: (R) => { delete R.spec.containers[0].name; } };
+  const namedServing = { svc: (S) => { delete S.spec.template.spec.containers[0].name; }, rev: (R) => { R.spec.containers[0].name = 'bridge'; } };
+  for (const [name, mut] of Object.entries({ namedTemplate, namedServing })) { const b = bridgeWorld(mut); const r = b.run(); assert.strictEqual(r.status, 0, name + out(r)); assert.match(out(r), /container-name\(/, name); const c = bridgeWorld(mut); const no = c.run({ EV_BRIDGE_RECONCILIATION: '' }); assert.notStrictEqual(no.status, 0, name); assert.doesNotMatch(c.w.calls(), /run deploy bizgenie-studio/, name); }
+});
+test('R3 an unnamed container is allowed ONLY for a single-container service; every other name shape is refused with the exact failing condition and no private value', { skip: !haveTools }, () => {
+  const SECRET = 'PRIVATE-NAME_Value9';
+  const cases = {
+    nullName: [{ svc: (S) => { S.spec.template.spec.containers[0].name = null; }, rev: (R) => { R.spec.containers[0].name = null; } }, 'CONTAINER_NAME_INVALID@0'],
+    emptyName: [{ svc: (S) => { S.spec.template.spec.containers[0].name = ''; }, rev: (R) => { R.spec.containers[0].name = ''; } }, 'CONTAINER_NAME_INVALID@0'],
+    numericName: [{ svc: (S) => { S.spec.template.spec.containers[0].name = 7; }, rev: (R) => { R.spec.containers[0].name = 7; } }, 'CONTAINER_NAME_INVALID@0'],
+    trailingHyphen: [{ svc: (S) => { S.spec.template.spec.containers[0].name = 'bridge-'; }, rev: (R) => { R.spec.containers[0].name = 'bridge-'; } }, 'CONTAINER_NAME_INVALID@0'],
+    invalidWithSecret: [{ svc: (S) => { S.spec.template.spec.containers[0].name = SECRET; }, rev: (R) => { R.spec.containers[0].name = SECRET; } }, 'CONTAINER_NAME_INVALID@0'],
+    sidecarUnnamedTemplate: [{ svc: (S) => { delete S.spec.template.spec.containers[0].name; S.spec.template.spec.containers.push({ name: 'side', image: 'x', env: [] }); }, rev: (R) => { delete R.spec.containers[0].name; } }, 'UNNAMED_CONTAINER_IN_MULTI_CONTAINER_SERVICE@0'],
+    sidecarUnnamedServing: [{ svc: (S) => { S.spec.template.spec.containers[0].name = 'bridge'; }, rev: (R) => { R.spec.containers[0].name = 'bridge'; R.spec.containers.push({ image: 'x', env: [] }); } }, 'UNNAMED_CONTAINER_IN_MULTI_CONTAINER_SERVICE@1'],
+    twoUnnamed: [{ svc: (S) => { delete S.spec.template.spec.containers[0].name; S.spec.template.spec.containers.push({ image: 'x', env: [] }); }, rev: (R) => { delete R.spec.containers[0].name; } }, 'UNNAMED_CONTAINER_IN_MULTI_CONTAINER_SERVICE@0'],
+    containerNotObject: [{ svc: (S) => { S.spec.template.spec.containers = ['x']; }, rev: (R) => { delete R.spec.containers[0].name; } }, 'CONTAINER_NOT_OBJECT@0'],
+    envNotArray: [{ svc: (S) => { delete S.spec.template.spec.containers[0].name; S.spec.template.spec.containers[0].env = 'oops'; }, rev: (R) => { delete R.spec.containers[0].name; } }, 'CONTAINER_ENV_NOT_ARRAY@0'],
+    envMalformed: [{ svc: (S) => { delete S.spec.template.spec.containers[0].name; S.spec.template.spec.containers[0].env.push({ value: SECRET }); }, rev: (R) => { delete R.spec.containers[0].name; } }, 'ENV_ENTRY_MALFORMED@0.'],
+    envDuplicate: [{ svc: (S) => { delete S.spec.template.spec.containers[0].name; S.spec.template.spec.containers[0].env.push({ ...S.spec.template.spec.containers[0].env[0] }); }, rev: (R) => { delete R.spec.containers[0].name; } }, 'ENV_NAME_DUPLICATE@0'],
+    noContainers: [{ svc: (S) => { S.spec.template.spec.containers = []; }, rev: (R) => { delete R.spec.containers[0].name; } }, 'CONTAINERS_NOT_ARRAY_OR_EMPTY'],
+    containersMissing: [{ svc: (S) => { delete S.spec.template.spec.containers; }, rev: (R) => { delete R.spec.containers[0].name; } }, 'CONTAINERS_MISSING'],
+  };
+  for (const [name, [mut, code]] of Object.entries(cases)) {
+    const b = bridgeWorld(mut); const r = b.run(); assert.notStrictEqual(r.status, 0, name); assert.doesNotMatch(b.w.calls(), /run deploy bizgenie-studio/, name);
+    const c = bridgeWorld(mut); const chk = c.w.run('a0-deploy.sh', ['check-templates'], { EV_RECONCILIATION: EVR, EV_BRIDGE_RECONCILIATION: BEV }); assert.doesNotMatch(out(chk), /TEMPLATE CHECK: PASS/, name);
+    assert.ok(codesOf(chk).some((x) => x.startsWith(code.replace(/\.$/, ''))), `${name}: expected ${code}, got ${codesOf(chk).join(',') || '(none)'}`);
+    assert.ok(!(chk.stdout + chk.stderr + r.stdout + r.stderr).includes(SECRET), name + ': a private value was echoed');
+  }
+});
 const py = have('python3') && spawnSync('python3', ['-c', 'import yaml']).status === 0;
 test('scanner patch tool: allowlist, no --remove, approved settings accepted', { skip: !py }, () => {
   const base = ['--api-image', `${REPO}/bizgenie-api@sha256:${'a'.repeat(64)}`, '--clamav-image', `${REPO}/clamav@sha256:${'b'.repeat(64)}`, '--suffix', 'a2s1', '--tag', 'a2-scanner'];

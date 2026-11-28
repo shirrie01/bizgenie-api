@@ -24,13 +24,32 @@ h12() { sha256sum | cut -c1-12; }
 # Metadata reads can fail silently inside `$(...)` when bash runs us in a conditional context (set -e is ignored there), producing an empty document that would compare "equal" to another empty one.
 # Container shape: every container has a DNS-label name (lowercase letter first, letter or digit last, at most 63 characters) and a well-formed, duplicate-free environment list. Duplicates are
 # NEVER collapsed into a map: they are refused outright, before comparing, fingerprinting, adopting or resuming.
-CONTAINERS_OK='type == "array" and length >= 1 and all(.[]; type == "object" and (.name | type == "string" and test("\\A[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\z")) and ((.env // []) | type == "array" and all(.[]; type == "object" and (.name | type == "string" and length > 0) and ((has("value") and has("valueFrom")) | not)) and ((map(.name) | length) == (map(.name) | unique | length))))'
-valid_service_json() { traffic_array_ok "$1" && jq -e '.spec.template.spec.containers != null and (.status.traffic | type == "array") and (([.status.traffic[]? | objects | .tag? | strings | select(length > 0)] | length) == ([.status.traffic[]? | objects | .tag? | strings | select(length > 0)] | unique | length))' <<<"$1" >/dev/null 2>&1 && jq -e ".spec.template.spec.containers | $CONTAINERS_OK" <<<"$1" >/dev/null 2>&1; }
-valid_revision_json() { jq -e '.spec.containers != null and (.status.conditions | type == "array")' <<<"$1" >/dev/null 2>&1 && jq -e ".spec.containers | $CONTAINERS_OK" <<<"$1" >/dev/null 2>&1; }
-read_svc() { local o; o=$(describe "$1") || { echo "STOP: the metadata command for service $1 failed (nonzero exit status): its output is not accepted" >&2; return 1; }; valid_service_json "$o" || { echo "STOP: service $1 metadata is malformed, has a duplicate or malformed environment entry, an invalid container name, or a traffic tag that occurs more than once (names only shown)" >&2; return 1; }; printf '%s' "$o"; }
-read_rev() { local o; o=$(revjson "$1") || { echo "STOP: the metadata command for revision $1 failed (nonzero exit status): its output is not accepted" >&2; return 1; }; valid_revision_json "$o" || { echo "STOP: revision $1 metadata is malformed, has a duplicate or malformed environment entry, or an invalid container name (names only shown)" >&2; return 1; }; printf '%s' "$o"; }
-need_service_json() { valid_service_json "$1" || die "could not read service $2: metadata failed, is malformed, has a duplicate or malformed environment entry, or an invalid container name: no conclusion drawn"; }
-need_revision_json() { valid_revision_json "$1" || die "could not read revision $2: metadata failed, is malformed, has a duplicate or malformed environment entry, or an invalid container name: no conclusion drawn"; }
+# Container identity (Cloud Run v1 makes the container `name` OPTIONAL and generates one when it is not supplied; live metadata for the bridge has exactly one container with NO name key).
+# Rule: an ABSENT name is accepted only when the service/revision has exactly ONE container (its identity is unambiguous); with more than one container every container must be named. A name that is PRESENT
+# must be a DNS label (letter first, letter or digit last, at most 63 characters): null, empty, non-string and malformed names are refused. Every container's environment must be an array of well-formed
+# entries (an object with a non-empty string name and not both value and valueFrom) with unique names; duplicates are never collapsed. Failures are reported as CONDITION CODES with container/entry
+# indices only, never values.
+join_codes() { local o="" p; for p in "$@"; do [ -z "$p" ] || o="${o:+$o,}$p"; done; printf '%s' "$o"; }
+container_codes() { # $1 json  $2 jq path of the containers array
+  local o; o=$(jq -r "$2"' as $cs | def dns: type == "string" and test("\\A[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\z");
+    (if $cs == null then ["CONTAINERS_MISSING"] elif ($cs | type) != "array" or ($cs | length) == 0 then ["CONTAINERS_NOT_ARRAY_OR_EMPTY"] else ($cs | length) as $n | [ $cs | to_entries[] | .key as $i | .value as $c |
+      if ($c | type) != "object" then "CONTAINER_NOT_OBJECT@\($i)" else
+        (if ($c | has("name")) then (if ($c.name | dns) then empty else "CONTAINER_NAME_INVALID@\($i)" end) elif $n == 1 then empty else "UNNAMED_CONTAINER_IN_MULTI_CONTAINER_SERVICE@\($i)" end),
+        (($c.env // []) as $e | if ($e | type) != "array" then "CONTAINER_ENV_NOT_ARRAY@\($i)" else
+          (($e | to_entries[] | select((.value | type) != "object" or ((.value.name | type) != "string") or ((.value.name | length) == 0) or (.value | has("value") and has("valueFrom"))) | "ENV_ENTRY_MALFORMED@\($i).\(.key)"),
+           (($e | map(select(type == "object") | .name)) as $nm | if ($nm | length) != ($nm | unique | length) then "ENV_NAME_DUPLICATE@\($i)" else empty end)) end) end ] end) | join(",")' <<<"$1" 2>/dev/null) || { printf 'METADATA_NOT_JSON'; return 0; }
+  printf '%s' "$o"; }
+service_codes() { local c t="" d=""; c=$(container_codes "$1" '.spec.template.spec.containers')
+  traffic_array_ok "$1" || t="TRAFFIC_INVALID"
+  jq -e '([.status.traffic[]? | objects | .tag? | strings | select(length > 0)] | length) == ([.status.traffic[]? | objects | .tag? | strings | select(length > 0)] | unique | length)' <<<"$1" >/dev/null 2>&1 || d="TRAFFIC_TAG_DUPLICATE"
+  join_codes "$c" "$t" "$d"; }
+revision_codes() { local c k=""; c=$(container_codes "$1" '.spec.containers'); jq -e '.status.conditions | type == "array"' <<<"$1" >/dev/null 2>&1 || k="STATUS_CONDITIONS_MISSING"; join_codes "$c" "$k"; }
+valid_service_json() { [ -z "$(service_codes "$1")" ]; }
+valid_revision_json() { [ -z "$(revision_codes "$1")" ]; }
+read_svc() { local o c; o=$(describe "$1") || { echo "STOP: the metadata command for service $1 failed (nonzero exit status): its output is not accepted" >&2; return 1; }; c=$(service_codes "$o"); [ -z "$c" ] || { echo "STOP: service $1 metadata rejected: conditions=[$c] (condition codes and indices only; no values)" >&2; return 1; }; printf '%s' "$o"; }
+read_rev() { local o c; o=$(revjson "$1") || { echo "STOP: the metadata command for revision $1 failed (nonzero exit status): its output is not accepted" >&2; return 1; }; c=$(revision_codes "$o"); [ -z "$c" ] || { echo "STOP: revision $1 metadata rejected: conditions=[$c] (condition codes and indices only; no values)" >&2; return 1; }; printf '%s' "$o"; }
+need_service_json() { local c; c=$(service_codes "$1"); [ -z "$c" ] || die "service $2 metadata rejected: conditions=[$c] (condition codes and indices only; no values): no conclusion drawn"; }
+need_revision_json() { local c; c=$(revision_codes "$1"); [ -z "$c" ] || die "revision $2 metadata rejected: conditions=[$c] (condition codes and indices only; no values): no conclusion drawn"; }
 # Canonical, secret-safe fingerprint of everything a NEW revision would inherit. Values are hashed (12 hex) and never printed; secret references are compared too.
 # $1 = JSON, $2 = "svc" (service object: template under .spec.template) or "rev" (revision object).
 fingerprint() {
@@ -67,7 +86,7 @@ template_matches_serving() { # $1 service name  $2 serving revision  $3 "reconci
        && [ "$(jq -r '[.spec.containers[]?.env[]? | select(.name == "SUPABASE_SERVICE_ROLE_KEY") | .valueFrom.secretKeyRef.name][0] // ""' <<<"$rj")" = "$HISTORICAL_ROLE_NAME" ]; then
       applied="$applied SUPABASE_SERVICE_ROLE_KEY($HISTORICAL_ROLE_NAME@$(jq -r '[.spec.containers[]?.env[]? | select(.name == "SUPABASE_SERVICE_ROLE_KEY") | .valueFrom.secretKeyRef.key][0] // "?"' <<<"$rj")->$APPROVED_ROLE_NAME@$APPROVED_ROLE_VERSION)"
     elif [ "${3:-}" = reconcile-bridge ] && [[ "$key" == ENV\|c0.* ]] && case " $REVIEWED_BRIDGE_ENV " in *" ${key#ENV|c0.} "*) true;; *) false;; esac && [ -z "${S[ENVREF|${key#ENV|}]:-}${R[ENVREF|${key#ENV|}]:-}" ]; then superseded="$superseded ${key#ENV|c0.}"
-    elif [ "${3:-}" = reconcile-bridge ] && [ "$key" = "RT|c0.name" ] && bridge_container_name_ok "$sj" "$rj" "${S[ANN|run.googleapis.com/container-dependencies]:-}" "${S[RT|volumes]:-}" "${R[RT|volumes]:-}"; then applied="$applied container-name($(jq -r '.spec.template.spec.containers[0].name' <<<"$sj")<-$(jq -r '.spec.containers[0].name' <<<"$rj"))"
+    elif [ "${3:-}" = reconcile-bridge ] && [ "$key" = "RT|c0.name" ] && bridge_container_name_ok "$sj" "$rj" "${S[ANN|run.googleapis.com/container-dependencies]:-}" "${S[RT|volumes]:-}" "${R[RT|volumes]:-}"; then applied="$applied container-name($(jq -r '.spec.template.spec.containers[0].name // "(unnamed)"' <<<"$sj")<-$(jq -r '.spec.containers[0].name // "(unnamed)"' <<<"$rj"))"
     else bad="$bad
   ${key%%|*} ${key#*|}"; fi
   done
@@ -96,7 +115,7 @@ template_matches_serving() { # $1 service name  $2 serving revision  $3 "reconci
 }
 bridge_structure() { # $1 json, $2 tmpl|rev
   local q; if [ "$2" = tmpl ]; then q='.spec.template.spec as $s | (.spec.template.metadata.annotations // {}) as $a'; else q='.spec as $s | (.metadata.annotations // {}) as $a'; fi
-  jq -e "$q"' | ($s.containers | length) == 1 and ($s.containers[0].name | type == "string" and test("\\A[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\z")) and (($a["run.googleapis.com/container-dependencies"] // "") == "")
+  jq -e "$q"' | ($s.containers | length) == 1 and ($s.containers[0] | (has("name") | not) or (.name | type == "string" and test("\\A[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\z"))) and (($a["run.googleapis.com/container-dependencies"] // "") == "")
     and (($s.volumes // []) | length) == 0 and (($s.containers[0].volumeMounts // []) | length) == 0
     and (($s.containers[0].ports // []) | length) == 1 and $s.containers[0].ports[0].containerPort == 8080 and (($s.containers[0].ports[0].name // "http1") == "http1") and (($s.containers[0].ports[0].protocol // "TCP") == "TCP")' <<<"$1" >/dev/null 2>&1
 }
@@ -104,7 +123,7 @@ bridge_structure() { # $1 json, $2 tmpl|rev
 bridge_container_name_ok() { # $1 service json  $2 revision json  $3 dependency-annotation hash  $4/$5 volume hashes
   local n1 n2; n1=$(jq -r '.spec.template.spec.containers[0].name // ""' <<<"$1"); n2=$(jq -r '.spec.containers[0].name // ""' <<<"$2")
   [ "$(jq '.spec.template.spec.containers | length' <<<"$1")" = 1 ] && [ "$(jq '.spec.containers | length' <<<"$2")" = 1 ] || return 1
-  [[ "$n1" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ && "$n2" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+  { [ -z "$n1" ] || [[ "$n1" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; } && { [ -z "$n2" ] || [[ "$n2" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; } || return 1
   [ "$3" = "$(printf '' | h12)" ]
 }
 # The ONLY environment names the A0 bridge file may contain (PORT is reserved by Cloud Run and must not be set). Flags must have the exact values below.
@@ -169,7 +188,7 @@ diagnose_bridge() {
   t=$(tv BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256); [ "$t" = "<absent>" ] && echo "  BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256         absent" || { [[ "$t" =~ ^[a-f0-9]{64}$ ]] && echo "  BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256         present, well-formed (value not shown)" || echo "  BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256         present, malformed"; }
   echo "== source SHA"; t=$(tv BG_BRIDGE_SOURCE_SHA); s_=$(sv BG_BRIDGE_SOURCE_SHA); printf '  template equals accepted API SHA dfd49116...: %s; serving equals it: %s\n' "$([ "$t" = dfd49116a0fe6bde11dbc25ca4599a03b8046999 ] && echo yes || echo no)" "$([ "$s_" = dfd49116a0fe6bde11dbc25ca4599a03b8046999 ] && echo yes || echo no)"
   echo "== container (names and runtime shape are not secret)"
-  echo "  template container names: $(jq -r '[.spec.template.spec.containers[].name] | join(",")' <<<"$sj")   serving container names: $(jq -r '[.spec.containers[].name] | join(",")' <<<"$rj")"
+  echo "  template container names: $(jq -r '[.spec.template.spec.containers[] | .name // "(unnamed)"] | join(",")' <<<"$sj")   serving container names: $(jq -r '[.spec.containers[] | .name // "(unnamed)"] | join(",")' <<<"$rj")"
   echo "  template ports/limits equal serving: $([ "$(jq -c '[.spec.template.spec.containers[0].ports, .spec.template.spec.containers[0].resources.limits]' <<<"$sj")" = "$(jq -c '[.spec.containers[0].ports, .spec.containers[0].resources.limits]' <<<"$rj")" ] && echo yes || echo NO)"
   echo "  probes present (template/serving): $(jq -r '[.spec.template.spec.containers[0] | (.startupProbe != null), (.livenessProbe != null), (.readinessProbe != null)] | @csv' <<<"$sj") / $(jq -r '[.spec.containers[0] | (.startupProbe != null), (.livenessProbe != null), (.readinessProbe != null)] | @csv' <<<"$rj")"
   echo "  volumes template/serving: $(jq '(.spec.template.spec.volumes // []) | length' <<<"$sj") / $(jq '(.spec.volumes // []) | length' <<<"$rj");  container-dependencies annotation present: $(jq -r '(.spec.template.metadata.annotations["run.googleapis.com/container-dependencies"] // "") != ""' <<<"$sj")"
