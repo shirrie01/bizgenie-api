@@ -19,7 +19,7 @@ if [ -z "${BG_A0_ISOLATED:-}" ]; then
 fi
 BG_A0_DIR=$(mktemp -d); chmod 700 "$BG_A0_DIR"; trap 'rm -rf "$BG_A0_DIR"' EXIT; export BG_A0_DIR
 HEAD
-for f in a0-lib.sh profile-deploy.sh profile-smoke.sh profile-prepare.js; do
+for f in a0-oci.sh a0-lib.sh profile-deploy.sh profile-smoke.sh profile-prepare.js; do
   m="BG_EMBED_END_$(echo "$f" | tr -c 'A-Za-z0-9\n' '_')"; grep -q "^$m\$" "$D/$f" && { echo "marker clash in $f" >&2; exit 1; }
   printf "cat > \"\$BG_A0_DIR/%s\" <<'%s'\n" "$f" "$m"; cat "$D/$f"; printf '%s\n' "$m"
 done

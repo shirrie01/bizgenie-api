@@ -10,6 +10,9 @@ BASE_BRIDGE_REV=bizgenie-studio-bridge-staging-step7-c023184c; BASE_BRIDGE_DIGES
 BASE_API_REV=bizgenie-api-staging-00029-wtc; BASE_API_DIGEST=sha256:e443d4bc136c79080f6535f78a7fb72a03d69a6ea39b91473ee3d84e240f7ae2
 PRIV="$HOME/.bg-private"; STATE="$PRIV/a0-state.json"; EVID="$PRIV/a0-smoke-evidence.json"; MAX_EVIDENCE_AGE=${MAX_EVIDENCE_AGE:-3600}
 die() { echo "STOP: $*" >&2; exit 1; }
+# Approved image reference -> (immutable parent digest, runtime digest Cloud Run reports): identical for a single-image manifest, the unique linux/amd64 child for an OCI/Docker index (a0-oci.sh). Every digest comparison below is made against the RUNTIME digest; the parent is kept alongside it in the state and evidence.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/a0-oci.sh"
+resolve_ref() { local r; r=$(oci_resolve "$1") || die "the approved image $1 could not be resolved to a verified runtime digest (see the STOP line above): nothing is deployed or adopted"; [[ "$r" =~ ^sha256:[a-f0-9]{64}\ sha256:[a-f0-9]{64}$ ]] || die "the digest resolver returned an unexpected result"; printf '%s' "$r"; }
 # Every metadata read captures the output, checks the exit status and prints NOTHING when the command failed (a command can print complete JSON and still exit nonzero).
 describe() { local o; o=$(gcloud run services describe "$1" --project="$P" --region="$R" --format=json) || return 1; printf '%s' "$o"; }
 revjson() { local o; o=$(gcloud run revisions describe "$1" --project="$P" --region="$R" --format=json) || return 1; printf '%s' "$o"; }

@@ -11,7 +11,7 @@ API_TAG=a0-dfd49116; TAG="$LC-dfd49116"; STATE="$PRIV/$LC-state.json"; EVID="$PR
 [ -s "$A0STATE" ] && [ -s "$PSTATE" ] || die "the previous stage's state ($PREV) and the A0 state must exist: complete and shift the previous stage first"
 BASE_BRIDGE_REV=$(jq -r '.bridgeRevision // ""' "$PSTATE"); BASE_BRIDGE_DIGEST=$(jq -r '.bridgeDigest // ""' "$PSTATE")
 [[ "$BASE_BRIDGE_REV" =~ ^bizgenie-studio-bridge-staging-[a-z0-9]+(-[a-z0-9]+)*$ && "$BASE_BRIDGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the previous stage recorded no valid bridge revision and digest"
-APIREV=$(jq -r '.apiRevision // ""' "$A0STATE"); APIDIG=$(jq -r '.apiDigest // ""' "$A0STATE"); [ -n "$APIREV" ] && [[ "$APIDIG" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the A0 state has no accepted API revision and digest"
+APIREV=$(jq -r '.apiRevision // ""' "$A0STATE"); APIPAR=$(jq -r '.apiParentDigest // ""' "$A0STATE"); [[ "$APIPAR" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the A0 state records no approved API parent digest: re-run the A0 api step with the corrected runner"; APIDIG=$(jq -r '.apiDigest // ""' "$A0STATE"); [ -n "$APIREV" ] && [[ "$APIDIG" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the A0 state has no accepted API revision and digest"
 # The accepted API tag (a0-dfd49116) stays on the non-serving API revision; the bridge tag of this stage is a1-/a2-dfd49116.
 env_matches_manifest() { # $1 env file, $2 private profile manifest (the validated envelope): the deployed file must be exactly its environment minus PORT; nothing is printed
   [ -s "$2" ] || die "the private validated manifest is missing: run the profile prepare step again"
@@ -79,14 +79,14 @@ case "$CMD" in
   echo "TEMPLATE CHECK: PASS (read-only; nothing changed)";;
  bridge)
   invalidate_downstream
-  : "${BRIDGE_REF:?export BRIDGE_REF}"; BD="${BRIDGE_REF##*@}"; Y="$PRIV/$LC-bridge-env.yaml"; MAN="$PRIV/$LC-manifest.json"; [ -s "$Y" ] && [ -s "$STATE" ] || die "run the profile prepare step first ($Y or the state is missing)"
+  : "${BRIDGE_REF:?export BRIDGE_REF}"; RES=$(resolve_ref "$BRIDGE_REF"); BDP=${RES% *}; BD=${RES#* }; Y="$PRIV/$LC-bridge-env.yaml"; MAN="$PRIV/$LC-manifest.json"; [ -s "$Y" ] && [ -s "$STATE" ] || die "run the profile prepare step first ($Y or the state is missing)"
   verify_api_tag "$APIREV" "$APIDIG"; require_profile_evidence
   J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service"; [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "the bridge is not serving the previous-stage revision (drift, or the previous stage was not shifted)"
   traffic_exact "$J" "$BASE_BRIDGE_REV" || die "the bridge traffic readback is malformed or is not exactly the previous-stage revision at 100%"
   [ "$(revdigest "$BASE_BRIDGE_REV")" = "$BASE_BRIDGE_DIGEST" ] || die "the rollback revision digest differs from the recorded one"
   validate_profile_env_file "$Y" "$APIREV"; env_matches_manifest "$Y" "$MAN"
   NEW=$(existing_tag "$J" "$BD" "$BASE_BRIDGE_REV")
-  if [ -n "$NEW" ]; then echo "bridge tag $TAG already points at $NEW with the accepted digest: ADOPTING it only if its environment equals the validated $PROFILE file"
+  if [ -n "$NEW" ]; then echo "bridge tag $TAG already points at $NEW with the accepted runtime digest: ADOPTING it only if its environment equals the validated $PROFILE file"
   else
     SBB=$(state_get bridgeRevisionsBefore); NOWB=$(list_revisions "$BRIDGE_SVC") || die "the revision list command failed: no conclusion drawn"; need_baseline_in "$NOWB" "$BASE_BRIDGE_REV"
     if [ -n "$SBB" ]; then for r in $NOWB; do case " $SBB " in *" $r "*) ;; *) die "a previous attempt left an UNTAGGED/unrecognised bridge revision ($r): inspect it read-only, do not redeploy";; esac; done; fi
@@ -96,11 +96,11 @@ case "$CMD" in
     J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service after the deploy"; NEW=$(tag_revision "$J" "$TAG"); [ -n "$NEW" ] && [ "$NEW" != "$AMBIGUOUS_TAG" ] || die "tagged bridge revision not found or ambiguous"
   fi
   [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "SERVING TRAFFIC CHANGED: run: bash profile-deploy.sh $PROFILE rollback-bridge"
-  [ "$(revdigest "$NEW")" = "$BD" ] || die "new bridge revision digest differs from BRIDGE_REF"
+  [ "$(revdigest "$NEW")" = "$BD" ] || die "new bridge revision runtime digest differs from the verified runtime digest of BRIDGE_REF"
   RJ=$(read_rev "$NEW") || die "cannot read the bridge revision"; ready "$RJ" || die "the bridge revision is not Ready"
   env_equals_file "$RJ" "$Y" || die "the bridge revision's environment is not exactly the validated $PROFILE file"
   [ "$(jq -r '[.spec.containers[0].env[]? | select(.name == "BG_BRIDGE_REVISION") | .value][0] // ""' <<<"$RJ")" = "$APIREV" ] || die "the bridge is not pinned to the accepted API revision $APIREV"
-  write_state bridgeRevision "$NEW"; write_state bridgeDigest "$BD"; write_state bridgeTag "$TAG"; write_state baseBridgeRevision "$BASE_BRIDGE_REV"; write_state apiRevision "$APIREV"; write_state apiDigest "$APIDIG"
+  write_state bridgeRevision "$NEW"; write_state bridgeDigest "$BD"; write_state bridgeParentDigest "$BDP"; write_state apiParentDigest "$APIPAR"; write_state bridgeTag "$TAG"; write_state baseBridgeRevision "$BASE_BRIDGE_REV"; write_state apiRevision "$APIREV"; write_state apiDigest "$APIDIG"
   write_state evTag "$(jq -r '.evTag // ""' "$A0STATE")"; write_state evTagRevision "$APIREV"
   write_state evProfileApproval "$EV_PROFILE_APPROVAL"; write_state evProfileScope "$EV_PROFILE_SCOPE"; write_state evProfileRollback "$EV_PROFILE_ROLLBACK"
   if [ "$PROFILE" = A2 ]; then write_state evDraftApproval "$EV_DRAFT_APPROVAL"; write_state evDraftBinding "$EV_DRAFT_BINDING"; write_state evDraftRollback "$EV_DRAFT_ROLLBACK"; fi
@@ -112,10 +112,10 @@ case "$CMD" in
   [ -n "$REV" ] && [ -n "$DIG" ] || die "no verified bridge checkpoint in the state: the last attempt did not complete"
   [ "$(jq -r '.baseBridgeRevision // ""' "$STATE")" = "$BASE_BRIDGE_REV" ] || die "the state was recorded against a different baseline"
   [ "$PROFILE_CONFIRM_REVISION" = "$REV" ] || die "PROFILE_CONFIRM_REVISION does not equal the accepted revision"
-  [ "$DIG" = "${BRIDGE_REF##*@}" ] || die "accepted digest (BRIDGE_REF) differs from the deployed $PROFILE digest"
+  RES=$(resolve_ref "$BRIDGE_REF"); [ "${RES#* }" = "$DIG" ] && [ "${RES% *}" = "$(state_get bridgeParentDigest)" ] || die "the verified approved digests of BRIDGE_REF (parent and runtime) differ from the deployed $PROFILE state"
   NAMES=$(printf '%s\n' "${SMOKE_CHECKS[@]}" | jq -R . | jq -sc .)
-  NOW=$(date +%s); jq -e --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg evtag "$(state_get evTag)" --argjson names "$NAMES" --argjson now "$NOW" --argjson max "$MAX_EVIDENCE_AGE" \
-    '.revision == $rev and .digest == $dig and .tag == $tag and .apiRevision == $api and .apiDigest == $apidig and .evTag == $evtag and .authenticatedRead == true and ([.checks[]?.name] | sort) == ($names | sort) and (.checks | all(.result == "PASS")) and ($now - .passedAt) >= 0 and ($now - .passedAt) <= $max' "$EVID" >/dev/null \
+  NOW=$(date +%s); jq -e --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg bpar "$(state_get bridgeParentDigest)" --arg apar "$APIPAR" --arg evtag "$(state_get evTag)" --argjson names "$NAMES" --argjson now "$NOW" --argjson max "$MAX_EVIDENCE_AGE" \
+    '.revision == $rev and .digest == $dig and .parentDigest == $bpar and .apiParentDigest == $apar and .tag == $tag and .apiRevision == $api and .apiDigest == $apidig and .evTag == $evtag and .authenticatedRead == true and ([.checks[]?.name] | sort) == ($names | sort) and (.checks | all(.result == "PASS")) and ($now - .passedAt) >= 0 and ($now - .passedAt) <= $max' "$EVID" >/dev/null \
     || die "smoke evidence does not cover this exact revision/digest/profile, is incomplete (the authenticated read is mandatory), failed, or is older than ${MAX_EVIDENCE_AGE}s: rerun profile-smoke.sh $PROFILE"
   J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service"; [ "$(tag_revision "$J" "$TAG")" = "$REV" ] || die "tag $TAG no longer points at $REV"
   [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "the bridge serving revision drifted since the smoke test"

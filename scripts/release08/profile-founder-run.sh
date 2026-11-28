@@ -8,6 +8,65 @@ if [ -z "${BG_A0_ISOLATED:-}" ]; then
   set +e; env -i HOME="$HOME" PATH="$PATH" TERM="${TERM:-dumb}" LANG=C.UTF-8 ${CLOUDSDK_CONFIG:+CLOUDSDK_CONFIG="$CLOUDSDK_CONFIG"} BG_A0_ISOLATED=1 BG_A0_LOG="$LOG" bash --noprofile --norc "$0" "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; exit "$rc"
 fi
 BG_A0_DIR=$(mktemp -d); chmod 700 "$BG_A0_DIR"; trap 'rm -rf "$BG_A0_DIR"' EXIT; export BG_A0_DIR
+cat > "$BG_A0_DIR/a0-oci.sh" <<'BG_EMBED_END_a0_oci_sh'
+#!/usr/bin/env bash
+# BG-RELEASE08 A0 — fail-closed OCI manifest resolver (sourced by a0-deploy.sh, a0-prepare.sh and the runner; never run on its own).
+# Cloud Run reports the RUNTIME manifest digest of a revision. When the approved image reference is an OCI/Docker image INDEX, that is the digest of the one linux/amd64 child, not the index digest,
+# so a plain equality against the approved reference is wrong for an index and must never be loosened into "any difference is fine".
+# oci_resolve REF -> prints "<approved parent digest> <runtime digest>" (the two are equal for a single-image manifest). Reads the registry manifests only (read-only), verifies that every manifest's bytes
+# hash to the digest it was requested by, and refuses anything ambiguous, malformed, missing, unrelated or wrong-platform. It prints codes and digests only, never tokens.
+OCI_HOST=europe-west1-docker.pkg.dev
+OCI_ACCEPT='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+OCI_DIGEST_RE='^sha256:[a-f0-9]{64}$'
+oci_fetch() { # $1 repository path (project/repo/image)  $2 digest  $3 output file: the bytes must hash to exactly the digest asked for
+  local t code h
+  t=$(gcloud auth print-access-token 2>/dev/null) && [ -n "$t" ] || { echo "OCI_TOKEN_UNAVAILABLE" >&2; return 1; }
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "$t" | curl -q -sS --proto =https --max-redirs 0 -m 30 -K - -H "Accept: $OCI_ACCEPT" -o "$3" -w '%{http_code}' "https://$OCI_HOST/v2/$1/manifests/$2" 2>/dev/null) || { echo "OCI_FETCH_FAILED" >&2; return 1; }
+  t=; [ "$code" = 200 ] || { echo "OCI_MANIFEST_HTTP_$code" >&2; return 1; }
+  h=$(sha256sum < "$3" | cut -d' ' -f1); [ "sha256:$h" = "$2" ] || { echo "OCI_MANIFEST_BYTES_DO_NOT_MATCH_DIGEST" >&2; return 1; }
+}
+oci_kind() { # $1 file -> prints image | index | (nothing = not an acceptable manifest)
+  jq -r '
+    def imt: ["application/vnd.oci.image.manifest.v1+json","application/vnd.docker.distribution.manifest.v2+json"];
+    def ixt: ["application/vnd.oci.image.index.v1+json","application/vnd.docker.distribution.manifest.list.v2+json"];
+    if type != "object" or .schemaVersion != 2 then empty
+    elif (has("layers") and has("config")) and (has("manifests") | not) and ((.layers | type) == "array" and (.layers | length) >= 1) and ((.config | type) == "object") and ((has("mediaType") | not) or (.mediaType | IN(imt[]))) then "image"
+    elif (has("manifests")) and (has("layers") | not) and (has("config") | not) and ((.manifests | type) == "array") and ((has("mediaType") | not) or (.mediaType | IN(ixt[]))) then "index"
+    else empty end' "$1" 2>/dev/null
+}
+# The one linux/amd64 executable child of an index. Every entry must be a well-formed descriptor (valid digest, positive integer size, an image-manifest media type, unique digest); exactly one entry may be
+# linux/amd64 (no variant); other platforms (including unknown/unknown attestation manifests) are ignored but must still be well-formed. Prints the child digest or nothing.
+oci_amd64_child() { # $1 index file
+  jq -r --arg re "$OCI_DIGEST_RE" '
+    def imt: ["application/vnd.oci.image.manifest.v1+json","application/vnd.docker.distribution.manifest.v2+json"];
+    .manifests as $m
+    | if ($m | length) < 1 or ($m | length) > 64 then empty
+      elif ($m | all(.[]; type == "object" and (.digest | type == "string" and test($re)) and (.size | type == "number" and . == floor and . > 0) and (.mediaType | type == "string" and IN(imt[])) and ((has("platform") | not) or (.platform | type == "object")))) | not then empty
+      elif (($m | map(.digest) | length) != ($m | map(.digest) | unique | length)) then empty
+      else [$m[] | select((.platform // {}) as $p | $p.os == "linux" and $p.architecture == "amd64" and (($p.variant // "") == ""))] as $c
+        | if ($c | length) == 1 then $c[0].digest else empty end
+      end' "$1" 2>/dev/null
+}
+oci_resolve() { # $1 image@sha256:... reference in the approved registry
+  local ref=$1 parent path tmp kind child ck
+  [[ "$ref" =~ ^$OCI_HOST/[a-z0-9-]+/[a-z0-9_-]+/[a-z0-9_-]+@sha256:[a-f0-9]{64}$ ]] || { echo "STOP: OCI_REFERENCE_MALFORMED" >&2; return 1; }
+  parent=${ref##*@}; path=${ref#"$OCI_HOST"/}; path=${path%@*}
+  tmp=$(mktemp -d) || return 1
+  if ! oci_fetch "$path" "$parent" "$tmp/p"; then rm -rf "$tmp"; echo "STOP: the approved manifest $parent could not be read and verified from the registry" >&2; return 1; fi
+  kind=$(oci_kind "$tmp/p")
+  case "$kind" in
+   image) rm -rf "$tmp"; printf '%s %s\n' "$parent" "$parent"; return 0;;
+   index)
+     child=$(oci_amd64_child "$tmp/p")
+     if ! [[ "$child" =~ $OCI_DIGEST_RE ]]; then rm -rf "$tmp"; echo "STOP: OCI_INDEX_HAS_NO_UNIQUE_VALID_LINUX_AMD64_CHILD (index $parent)" >&2; return 1; fi
+     if ! oci_fetch "$path" "$child" "$tmp/c"; then rm -rf "$tmp"; echo "STOP: the linux/amd64 child $child of index $parent could not be read and verified" >&2; return 1; fi
+     ck=$(oci_kind "$tmp/c"); rm -rf "$tmp"
+     [ "$ck" = image ] || { echo "STOP: OCI_CHILD_IS_NOT_AN_IMAGE_MANIFEST (child $child of index $parent)" >&2; return 1; }
+     printf '%s %s\n' "$parent" "$child"; return 0;;
+   *) rm -rf "$tmp"; echo "STOP: OCI_MANIFEST_NOT_AN_ACCEPTABLE_IMAGE_OR_INDEX ($parent)" >&2; return 1;;
+  esac
+}
+BG_EMBED_END_a0_oci_sh
 cat > "$BG_A0_DIR/a0-lib.sh" <<'BG_EMBED_END_a0_lib_sh'
 #!/usr/bin/env bash
 # BG-RELEASE08 E2 — controlled TAGGED deployments for A0 (v2). Cloud Shell. Usage:  bash a0-deploy.sh api | bridge | shift-bridge | rollback-bridge
@@ -21,6 +80,9 @@ BASE_BRIDGE_REV=bizgenie-studio-bridge-staging-step7-c023184c; BASE_BRIDGE_DIGES
 BASE_API_REV=bizgenie-api-staging-00029-wtc; BASE_API_DIGEST=sha256:e443d4bc136c79080f6535f78a7fb72a03d69a6ea39b91473ee3d84e240f7ae2
 PRIV="$HOME/.bg-private"; STATE="$PRIV/a0-state.json"; EVID="$PRIV/a0-smoke-evidence.json"; MAX_EVIDENCE_AGE=${MAX_EVIDENCE_AGE:-3600}
 die() { echo "STOP: $*" >&2; exit 1; }
+# Approved image reference -> (immutable parent digest, runtime digest Cloud Run reports): identical for a single-image manifest, the unique linux/amd64 child for an OCI/Docker index (a0-oci.sh). Every digest comparison below is made against the RUNTIME digest; the parent is kept alongside it in the state and evidence.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/a0-oci.sh"
+resolve_ref() { local r; r=$(oci_resolve "$1") || die "the approved image $1 could not be resolved to a verified runtime digest (see the STOP line above): nothing is deployed or adopted"; [[ "$r" =~ ^sha256:[a-f0-9]{64}\ sha256:[a-f0-9]{64}$ ]] || die "the digest resolver returned an unexpected result"; printf '%s' "$r"; }
 # Every metadata read captures the output, checks the exit status and prints NOTHING when the command failed (a command can print complete JSON and still exit nonzero).
 describe() { local o; o=$(gcloud run services describe "$1" --project="$P" --region="$R" --format=json) || return 1; printf '%s' "$o"; }
 revjson() { local o; o=$(gcloud run revisions describe "$1" --project="$P" --region="$R" --format=json) || return 1; printf '%s' "$o"; }
@@ -300,7 +362,7 @@ API_TAG=a0-dfd49116; TAG="$LC-dfd49116"; STATE="$PRIV/$LC-state.json"; EVID="$PR
 [ -s "$A0STATE" ] && [ -s "$PSTATE" ] || die "the previous stage's state ($PREV) and the A0 state must exist: complete and shift the previous stage first"
 BASE_BRIDGE_REV=$(jq -r '.bridgeRevision // ""' "$PSTATE"); BASE_BRIDGE_DIGEST=$(jq -r '.bridgeDigest // ""' "$PSTATE")
 [[ "$BASE_BRIDGE_REV" =~ ^bizgenie-studio-bridge-staging-[a-z0-9]+(-[a-z0-9]+)*$ && "$BASE_BRIDGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the previous stage recorded no valid bridge revision and digest"
-APIREV=$(jq -r '.apiRevision // ""' "$A0STATE"); APIDIG=$(jq -r '.apiDigest // ""' "$A0STATE"); [ -n "$APIREV" ] && [[ "$APIDIG" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the A0 state has no accepted API revision and digest"
+APIREV=$(jq -r '.apiRevision // ""' "$A0STATE"); APIPAR=$(jq -r '.apiParentDigest // ""' "$A0STATE"); [[ "$APIPAR" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the A0 state records no approved API parent digest: re-run the A0 api step with the corrected runner"; APIDIG=$(jq -r '.apiDigest // ""' "$A0STATE"); [ -n "$APIREV" ] && [[ "$APIDIG" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the A0 state has no accepted API revision and digest"
 # The accepted API tag (a0-dfd49116) stays on the non-serving API revision; the bridge tag of this stage is a1-/a2-dfd49116.
 env_matches_manifest() { # $1 env file, $2 private profile manifest (the validated envelope): the deployed file must be exactly its environment minus PORT; nothing is printed
   [ -s "$2" ] || die "the private validated manifest is missing: run the profile prepare step again"
@@ -368,14 +430,14 @@ case "$CMD" in
   echo "TEMPLATE CHECK: PASS (read-only; nothing changed)";;
  bridge)
   invalidate_downstream
-  : "${BRIDGE_REF:?export BRIDGE_REF}"; BD="${BRIDGE_REF##*@}"; Y="$PRIV/$LC-bridge-env.yaml"; MAN="$PRIV/$LC-manifest.json"; [ -s "$Y" ] && [ -s "$STATE" ] || die "run the profile prepare step first ($Y or the state is missing)"
+  : "${BRIDGE_REF:?export BRIDGE_REF}"; RES=$(resolve_ref "$BRIDGE_REF"); BDP=${RES% *}; BD=${RES#* }; Y="$PRIV/$LC-bridge-env.yaml"; MAN="$PRIV/$LC-manifest.json"; [ -s "$Y" ] && [ -s "$STATE" ] || die "run the profile prepare step first ($Y or the state is missing)"
   verify_api_tag "$APIREV" "$APIDIG"; require_profile_evidence
   J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service"; [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "the bridge is not serving the previous-stage revision (drift, or the previous stage was not shifted)"
   traffic_exact "$J" "$BASE_BRIDGE_REV" || die "the bridge traffic readback is malformed or is not exactly the previous-stage revision at 100%"
   [ "$(revdigest "$BASE_BRIDGE_REV")" = "$BASE_BRIDGE_DIGEST" ] || die "the rollback revision digest differs from the recorded one"
   validate_profile_env_file "$Y" "$APIREV"; env_matches_manifest "$Y" "$MAN"
   NEW=$(existing_tag "$J" "$BD" "$BASE_BRIDGE_REV")
-  if [ -n "$NEW" ]; then echo "bridge tag $TAG already points at $NEW with the accepted digest: ADOPTING it only if its environment equals the validated $PROFILE file"
+  if [ -n "$NEW" ]; then echo "bridge tag $TAG already points at $NEW with the accepted runtime digest: ADOPTING it only if its environment equals the validated $PROFILE file"
   else
     SBB=$(state_get bridgeRevisionsBefore); NOWB=$(list_revisions "$BRIDGE_SVC") || die "the revision list command failed: no conclusion drawn"; need_baseline_in "$NOWB" "$BASE_BRIDGE_REV"
     if [ -n "$SBB" ]; then for r in $NOWB; do case " $SBB " in *" $r "*) ;; *) die "a previous attempt left an UNTAGGED/unrecognised bridge revision ($r): inspect it read-only, do not redeploy";; esac; done; fi
@@ -385,11 +447,11 @@ case "$CMD" in
     J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service after the deploy"; NEW=$(tag_revision "$J" "$TAG"); [ -n "$NEW" ] && [ "$NEW" != "$AMBIGUOUS_TAG" ] || die "tagged bridge revision not found or ambiguous"
   fi
   [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "SERVING TRAFFIC CHANGED: run: bash profile-deploy.sh $PROFILE rollback-bridge"
-  [ "$(revdigest "$NEW")" = "$BD" ] || die "new bridge revision digest differs from BRIDGE_REF"
+  [ "$(revdigest "$NEW")" = "$BD" ] || die "new bridge revision runtime digest differs from the verified runtime digest of BRIDGE_REF"
   RJ=$(read_rev "$NEW") || die "cannot read the bridge revision"; ready "$RJ" || die "the bridge revision is not Ready"
   env_equals_file "$RJ" "$Y" || die "the bridge revision's environment is not exactly the validated $PROFILE file"
   [ "$(jq -r '[.spec.containers[0].env[]? | select(.name == "BG_BRIDGE_REVISION") | .value][0] // ""' <<<"$RJ")" = "$APIREV" ] || die "the bridge is not pinned to the accepted API revision $APIREV"
-  write_state bridgeRevision "$NEW"; write_state bridgeDigest "$BD"; write_state bridgeTag "$TAG"; write_state baseBridgeRevision "$BASE_BRIDGE_REV"; write_state apiRevision "$APIREV"; write_state apiDigest "$APIDIG"
+  write_state bridgeRevision "$NEW"; write_state bridgeDigest "$BD"; write_state bridgeParentDigest "$BDP"; write_state apiParentDigest "$APIPAR"; write_state bridgeTag "$TAG"; write_state baseBridgeRevision "$BASE_BRIDGE_REV"; write_state apiRevision "$APIREV"; write_state apiDigest "$APIDIG"
   write_state evTag "$(jq -r '.evTag // ""' "$A0STATE")"; write_state evTagRevision "$APIREV"
   write_state evProfileApproval "$EV_PROFILE_APPROVAL"; write_state evProfileScope "$EV_PROFILE_SCOPE"; write_state evProfileRollback "$EV_PROFILE_ROLLBACK"
   if [ "$PROFILE" = A2 ]; then write_state evDraftApproval "$EV_DRAFT_APPROVAL"; write_state evDraftBinding "$EV_DRAFT_BINDING"; write_state evDraftRollback "$EV_DRAFT_ROLLBACK"; fi
@@ -401,10 +463,10 @@ case "$CMD" in
   [ -n "$REV" ] && [ -n "$DIG" ] || die "no verified bridge checkpoint in the state: the last attempt did not complete"
   [ "$(jq -r '.baseBridgeRevision // ""' "$STATE")" = "$BASE_BRIDGE_REV" ] || die "the state was recorded against a different baseline"
   [ "$PROFILE_CONFIRM_REVISION" = "$REV" ] || die "PROFILE_CONFIRM_REVISION does not equal the accepted revision"
-  [ "$DIG" = "${BRIDGE_REF##*@}" ] || die "accepted digest (BRIDGE_REF) differs from the deployed $PROFILE digest"
+  RES=$(resolve_ref "$BRIDGE_REF"); [ "${RES#* }" = "$DIG" ] && [ "${RES% *}" = "$(state_get bridgeParentDigest)" ] || die "the verified approved digests of BRIDGE_REF (parent and runtime) differ from the deployed $PROFILE state"
   NAMES=$(printf '%s\n' "${SMOKE_CHECKS[@]}" | jq -R . | jq -sc .)
-  NOW=$(date +%s); jq -e --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg evtag "$(state_get evTag)" --argjson names "$NAMES" --argjson now "$NOW" --argjson max "$MAX_EVIDENCE_AGE" \
-    '.revision == $rev and .digest == $dig and .tag == $tag and .apiRevision == $api and .apiDigest == $apidig and .evTag == $evtag and .authenticatedRead == true and ([.checks[]?.name] | sort) == ($names | sort) and (.checks | all(.result == "PASS")) and ($now - .passedAt) >= 0 and ($now - .passedAt) <= $max' "$EVID" >/dev/null \
+  NOW=$(date +%s); jq -e --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg bpar "$(state_get bridgeParentDigest)" --arg apar "$APIPAR" --arg evtag "$(state_get evTag)" --argjson names "$NAMES" --argjson now "$NOW" --argjson max "$MAX_EVIDENCE_AGE" \
+    '.revision == $rev and .digest == $dig and .parentDigest == $bpar and .apiParentDigest == $apar and .tag == $tag and .apiRevision == $api and .apiDigest == $apidig and .evTag == $evtag and .authenticatedRead == true and ([.checks[]?.name] | sort) == ($names | sort) and (.checks | all(.result == "PASS")) and ($now - .passedAt) >= 0 and ($now - .passedAt) <= $max' "$EVID" >/dev/null \
     || die "smoke evidence does not cover this exact revision/digest/profile, is incomplete (the authenticated read is mandatory), failed, or is older than ${MAX_EVIDENCE_AGE}s: rerun profile-smoke.sh $PROFILE"
   J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service"; [ "$(tag_revision "$J" "$TAG")" = "$REV" ] || die "tag $TAG no longer points at $REV"
   [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "the bridge serving revision drifted since the smoke test"
@@ -505,8 +567,9 @@ if jq -e . "$BODY" >/dev/null 2>&1; then
 else FOUND=no; fi
 chk "authenticated response carries the recorded Fonzo project fingerprint" yes "$FOUND"
 if [ "$FAIL" = 0 ]; then
-  umask 077; jq -n --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg evtag "$EVTAG" --argjson checks "$CHECKS" --argjson now "$(date +%s)" \
-    '{revision:$rev,digest:$dig,tag:$tag,apiRevision:$api,apiDigest:$apidig,evTag:$evtag,authenticatedRead:true,checks:$checks,passedAt:$now}' > "$EVID.tmp" && mv "$EVID.tmp" "$EVID"; chmod 600 "$EVID"
+  umask 077; BPAR=$(jq -r '.bridgeParentDigest // ""' "$STATE"); APAR=$(jq -r '.apiParentDigest // ""' "$STATE"); [[ "$BPAR" =~ ^sha256:[a-f0-9]{64}$ && "$APAR" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the state lacks the approved parent digests: run the api and bridge steps again"
+  jq -n --arg bpar "$BPAR" --arg apar "$APAR" --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg evtag "$EVTAG" --argjson checks "$CHECKS" --argjson now "$(date +%s)" \
+    '{revision:$rev,digest:$dig,parentDigest:$bpar,apiParentDigest:$apar,tag:$tag,apiRevision:$api,apiDigest:$apidig,evTag:$evtag,authenticatedRead:true,checks:$checks,passedAt:$now}' > "$EVID.tmp" && mv "$EVID.tmp" "$EVID"; chmod 600 "$EVID"
   echo "$PROFILE SMOKE: PASS (evidence written, valid 60 minutes)"
 else rm -f "$EVID"; echo "$PROFILE SMOKE: FAIL: do not shift traffic"; exit 1; fi
 BG_EMBED_END_profile_smoke_sh
@@ -641,6 +704,7 @@ case "$CMD" in
   say "$PROFILE read-only template check, then a tagged NO-TRAFFIC bridge revision and the mandatory smoke"
   export EV_PROFILE_APPROVAL=$(askv "EV_PROFILE_APPROVAL (the NEW approval comment)") EV_PROFILE_SCOPE=$(askv "EV_PROFILE_SCOPE") EV_PROFILE_ROLLBACK=$(askv "EV_PROFILE_ROLLBACK")
   if [ "$PROFILE" = A2 ]; then export EV_DRAFT_APPROVAL=$(askv "EV_DRAFT_APPROVAL") EV_DRAFT_BINDING=$(askv "EV_DRAFT_BINDING") EV_DRAFT_ROLLBACK=$(askv "EV_DRAFT_ROLLBACK"); fi
+  . "$BG_A0_DIR/a0-oci.sh"; res=$(oci_resolve "$BRIDGE_REF") || die "the approved bridge image does not resolve to a verified runtime digest (read-only; nothing deployed)"; echo "bridge image: approved ${res% *} runtime ${res#* }"
   "${DEPLOY[@]}" check-templates; "${DEPLOY[@]}" bridge
   bash "$BG_A0_DIR/profile-smoke.sh" "$PROFILE"
   say "CHECKPOINT — traffic has NOT shifted"; echo "Review the PASS lines, then:   bash profile-founder-run.sh $PROFILE shift"; echo "Log: $BG_A0_LOG";;

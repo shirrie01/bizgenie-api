@@ -2,6 +2,9 @@
 # Test stub for curl used by the A1/A2 smoke: deterministic status codes by method and path. Records argv; the authenticated call (-K -) is answered from auth-code/auth-body.
 echo "$*" >> "$STUB_DIR/curl-argv.log"
 out=""; auth=0; args=("$@"); for ((i=0;i<${#args[@]};i++)); do case "${args[$i]}" in -o) out="${args[$((i+1))]}";; -K) auth=1;; esac; done
+case "$*" in *"https://europe-west1-docker.pkg.dev/v2/"*) # registry manifest read: served from $STUB_DIR/oci/<hex digest>; a missing fixture is HTTP 404
+  u="${*##* }"; hex="${u##*sha256:}"; cat > "$STUB_DIR/curl-registry-stdin.log"; echo "$u" >> "$STUB_DIR/registry-requests.log"
+  if [ -f "$STUB_DIR/oci/$hex" ]; then cp "$STUB_DIR/oci/$hex" "$out"; printf 200; else : > "$out"; printf 404; fi; exit 0;; esac
 if [ "$auth" = 1 ]; then cat > "$STUB_DIR/curl-stdin.log"; [ -n "$out" ] && cp "$STUB_DIR/auth-body" "$out"; printf '%s' "$(cat "$STUB_DIR/auth-code")"; exit 0; fi
 all="$*"; PIN="${STUB_PINNED_CAMPAIGN:-}"
 case "$all" in

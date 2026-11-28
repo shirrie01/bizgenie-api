@@ -52,6 +52,7 @@ case "$CMD" in
   say "$PROFILE read-only template check, then a tagged NO-TRAFFIC bridge revision and the mandatory smoke"
   export EV_PROFILE_APPROVAL=$(askv "EV_PROFILE_APPROVAL (the NEW approval comment)") EV_PROFILE_SCOPE=$(askv "EV_PROFILE_SCOPE") EV_PROFILE_ROLLBACK=$(askv "EV_PROFILE_ROLLBACK")
   if [ "$PROFILE" = A2 ]; then export EV_DRAFT_APPROVAL=$(askv "EV_DRAFT_APPROVAL") EV_DRAFT_BINDING=$(askv "EV_DRAFT_BINDING") EV_DRAFT_ROLLBACK=$(askv "EV_DRAFT_ROLLBACK"); fi
+  . "$BG_A0_DIR/a0-oci.sh"; res=$(oci_resolve "$BRIDGE_REF") || die "the approved bridge image does not resolve to a verified runtime digest (read-only; nothing deployed)"; echo "bridge image: approved ${res% *} runtime ${res#* }"
   "${DEPLOY[@]}" check-templates; "${DEPLOY[@]}" bridge
   bash "$BG_A0_DIR/profile-smoke.sh" "$PROFILE"
   say "CHECKPOINT — traffic has NOT shifted"; echo "Review the PASS lines, then:   bash profile-founder-run.sh $PROFILE shift"; echo "Log: $BG_A0_LOG";;
