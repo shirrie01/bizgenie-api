@@ -5,3 +5,4 @@ npm-debug.log*
 scripts/staging/staging.env
 
 /artifacts/golden-journey/
+node_modules
