@@ -23,11 +23,11 @@ case "$CMD" in
   say "0a. read-only template compatibility, before anything is deployed"
   bash "$BG_A0_DIR/a0-deploy.sh" check-templates
   say "0. the accepted E1 images exist in the registry with exactly these digests (read-only)"
-  for ref in "$API_REF" "$BRIDGE_REF"; do got=$(gcloud artifacts docker images describe "$ref" --project="$P" --format='value(image_summary.digest)') || die "cannot read $ref"; [ "$got" = "${ref##*@}" ] || die "registry digest differs for ${ref%%@*}"; done; echo "both digests confirmed"
+  for ref in "$API_REF" "$BRIDGE_REF"; do got=$(gcloud artifacts docker images describe "$ref" --project="$P" --format='value(image_summary.digest)') || die "cannot read $ref"; [ "$got" = "${ref##*@}" ] || die "registry digest differs for ${ref%%@*}"; . "$BG_A0_DIR/a0-oci.sh"; res=$(oci_resolve "$ref") || die "the approved image ${ref%%@*} does not resolve to one verified linux/amd64 runtime digest"; echo "  $(basename "${ref%%@*}"): approved ${res% *} runtime ${res#* }"; done; echo "both approved digests confirmed and resolved"
   say "1. tagged NO-TRAFFIC API revision (serving API unchanged; template/config validated before deploy)"
   bash "$BG_A0_DIR/a0-deploy.sh" api
   APIREV=$(jq -r .apiRevision "$PRIV/a0-state.json"); echo
-  echo "Post this readback as ONE comment on issue #191, then paste that comment's URL below:"; echo "  A0 API tag readback: tag a0-dfd49116 -> $APIREV, digest ${API_REF##*@}, traffic 0%"
+  echo "Post this readback as ONE comment on issue #191, then paste that comment's URL below:"; echo "  A0 API tag readback: tag a0-dfd49116 -> $APIREV, approved parent $(jq -r .apiParentDigest "$PRIV/a0-state.json"), runtime digest $(jq -r .apiDigest "$PRIV/a0-state.json"), traffic 0%"
   read -r -p "EV_TAG (URL of the readback comment): " EV_TAG; read -r -p "EV_SCOPE (independent scope readback comment URL): " EV_SCOPE; read -r -p "EV_ROLLBACK (rollback readback comment URL): " EV_ROLLBACK
   export EV_TAG EV_SCOPE EV_ROLLBACK NEW_API_REVISION="$APIREV" NEW_API_TAG=a0-dfd49116
   say "2. private A0 manifest (hidden prompts) and Release 07 offline validation"

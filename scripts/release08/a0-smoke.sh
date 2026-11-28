@@ -62,7 +62,8 @@ if jq -e . "$BODY" >/dev/null 2>&1; then
 else FOUND=no; fi
 chk "authenticated response carries the recorded Fairway project fingerprint" yes "$FOUND"
 if [ "$FAIL" = 0 ]; then
-  umask 077; jq -n --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg evtag "$EVTAG" --argjson checks "$CHECKS" --argjson now "$(date +%s)" \
-    '{revision:$rev,digest:$dig,tag:$tag,apiRevision:$api,apiDigest:$apidig,evTag:$evtag,authenticatedRead:true,checks:$checks,passedAt:$now}' > "$EVID.tmp" && mv "$EVID.tmp" "$EVID"; chmod 600 "$EVID"
+  umask 077; BPAR=$(jq -r '.bridgeParentDigest // ""' "$STATE"); APAR=$(jq -r '.apiParentDigest // ""' "$STATE"); [[ "$BPAR" =~ ^sha256:[a-f0-9]{64}$ && "$APAR" =~ ^sha256:[a-f0-9]{64}$ ]] || die "the state lacks the approved parent digests: run the api and bridge steps again"
+  jq -n --arg bpar "$BPAR" --arg apar "$APAR" --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$APIDIG" --arg evtag "$EVTAG" --argjson checks "$CHECKS" --argjson now "$(date +%s)" \
+    '{revision:$rev,digest:$dig,parentDigest:$bpar,apiParentDigest:$apar,tag:$tag,apiRevision:$api,apiDigest:$apidig,evTag:$evtag,authenticatedRead:true,checks:$checks,passedAt:$now}' > "$EVID.tmp" && mv "$EVID.tmp" "$EVID"; chmod 600 "$EVID"
   echo "A0 SMOKE: PASS (evidence written, valid 60 minutes)"
 else rm -f "$EVID"; echo "A0 SMOKE: FAIL: do not shift traffic"; exit 1; fi

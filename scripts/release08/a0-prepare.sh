@@ -36,6 +36,8 @@ traffic_ok "$BJ" && traffic_ok "$AJ" || die "a service traffic response is malfo
 [ "$(serving "$BJ")" = "$BASE_BRIDGE_REV" ] || die "bridge serving revision is not $BASE_BRIDGE_REV (drift): re-run the inventory"
 [ "$(serving "$AJ")" = "$BASE_API_REV" ] || die "API serving revision is not $BASE_API_REV (drift): re-run the inventory"
 # Cloud Run returns status.imageDigest as <repository>@sha256:<64 hex>; reduce to the bare digest and fail closed on anything else (missing, malformed, uppercase, short).
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/a0-oci.sh"
+resolve_ref() { local r; r=$(oci_resolve "$1") || die "the approved image $1 could not be resolved to a verified runtime digest"; printf '%s' "$r"; }
 norm_digest() { local v=${1##*@}; [[ "$v" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1; printf '%s' "$v"; }
 dig_of() { local raw; raw=$(gcloud run revisions describe "$1" --project="$P" --region="$R" --format='value(status.imageDigest)') || return 1; norm_digest "$raw" || { echo "STOP: revision $1 reported a missing or malformed image digest" >&2; return 1; }; }
 [ "$(dig_of "$BASE_BRIDGE_REV")" = "$BASE_BRIDGE_DIGEST" ] || die "bridge rollback digest differs from the recorded one"
@@ -45,7 +47,7 @@ BREV=$(gcloud run revisions describe "$BASE_BRIDGE_REV" --project="$P" --region=
 echo "bridge $BASE_BRIDGE_REV and API $BASE_API_REV are serving and match the recorded digests"
 
 say "2/6 the new API revision: Ready, tagged, 0% traffic, image equals API_REF"
-[ "$(dig_of "$NEW_API_REVISION")" = "${API_REF##*@}" ] || die "NEW_API_REVISION image digest differs from API_REF"
+RES=$(resolve_ref "$API_REF"); resolve_ref "$BRIDGE_REF" >/dev/null; [ "$(dig_of "$NEW_API_REVISION")" = "${RES#* }" ] || die "NEW_API_REVISION runtime digest differs from the verified runtime digest of API_REF"
 jq -e --arg r "$NEW_API_REVISION" --arg t "$NEW_API_TAG" "$TRAFFIC_NORM"' [.status.traffic | norm | .[] | select(.revisionName == $r and .tag == $t and .percent == 0)] | length == 1' <<<"$AJ" >/dev/null || die "revision is not tagged $NEW_API_TAG at 0% traffic"
 TARGET_URL=$(jq -r --arg t "$NEW_API_TAG" '[.status.traffic[]? | select(.tag == $t) | .url][0] // ""' <<<"$AJ"); AUDIENCE=$(jq -r '.status.url // ""' <<<"$AJ")
 # BEGIN url-validation (the service's own status.url is the authority; both Cloud Run hostname styles are accepted; nothing else is)
