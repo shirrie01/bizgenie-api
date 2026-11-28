@@ -6,7 +6,10 @@ const root = path.join(__dirname, '..'); const S = path.join(root, 'scripts', 'r
 const have = (c) => spawnSync('sh', ['-c', `command -v ${c}`]).status === 0; const haveTools = have('bash') && have('jq') && have('sha256sum');
 const BB = 'bizgenie-studio-bridge-staging-step7-c023184c', BA = 'bizgenie-api-staging-00029-wtc', NEWB = 'bizgenie-studio-bridge-staging-00040-xyz', NEWA = 'bizgenie-api-staging-00041-abc';
 const BBD = 'sha256:312be533f275ad578e52973ec6fb00eff266a07d1af53de6982ab423bf96ce18', BAD = 'sha256:e443d4bc136c79080f6535f78a7fb72a03d69a6ea39b91473ee3d84e240f7ae2';
-const NBD = 'sha256:' + '5'.repeat(64), NAD = 'sha256:' + 'a'.repeat(64); const REPO = 'europe-west1-docker.pkg.dev/bizgenie-backend/cloud-run-source-deploy';
+// Registry manifests are content-addressed: the synthetic approved digests are the real sha256 of synthetic single-image manifests, served by the curl stub from $STUB_DIR/oci.
+const sha = (b) => require('node:crypto').createHash('sha256').update(b).digest('hex');
+const imgManifest = (n) => JSON.stringify({ schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json', config: { mediaType: 'application/vnd.oci.image.config.v1+json', digest: 'sha256:' + sha('cfg' + n), size: 10 }, layers: [{ mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: 'sha256:' + sha('layer' + n), size: 100 }] });
+const MANI_A = imgManifest('api'), MANI_B = imgManifest('bridge'); const NBD = 'sha256:' + sha(MANI_B), NAD = 'sha256:' + sha(MANI_A); const REPO = 'europe-west1-docker.pkg.dev/bizgenie-backend/cloud-run-source-deploy';
 const ctr = (env, extra = {}) => ({ name: 'c', image: 'x', ports: [{ containerPort: 8080 }], resources: { limits: { cpu: '1', memory: '512Mi' } }, env, ...extra });
 const tmpl = (env, sa = 'sa@x', ann = {}) => ({ serviceAccountName: sa, containerConcurrency: 80, timeoutSeconds: 300, containers: [ctr(env)], _ann: ann });
 function svcJson(name, spec, traffic, latest) { return { status: { latestReadyRevisionName: latest, traffic, url: 'https://x.run.app' }, spec: { template: { metadata: { annotations: spec._ann }, spec: (({ _ann, ...r }) => r)(spec) } } }; }
@@ -24,6 +27,7 @@ function world({ svcEnv, revEnv, svcSa = 'sa@x', revSa = 'sa@x', bridgeEnvOnNew,
   if (preTagged !== true && preTagged !== 'api') untag('svc-bizgenie-api-staging.json'); if (preTagged !== true) untag('svc-bizgenie-studio-bridge-staging.json');
   // a successful deploy creates the tagged, 0% revision (the stub mirrors what Cloud Run reports afterwards)
   fs.writeFileSync(path.join(d, 'deploy-effect.sh'), `#!/bin/sh\nsvc=$3; case "$svc" in bizgenie-api-staging) rev=${NEWA};; *) rev=${NEWB};; esac\nf="$STUB_DIR/svc-$svc.json"; jq --arg r "$rev" '.status.traffic += [{revisionName:$r,percent:0,tag:"a0-dfd49116",url:"https://a0-dfd49116---bizgenie-studio-bridge-staging-303691956826.europe-west1.run.app"}]' "$f" > "$f.x" && mv "$f.x" "$f"\n`); const bin = path.join(home, 'bin'); fs.mkdirSync(bin); fs.copyFileSync(STUB, path.join(bin, 'gcloud')); fs.chmodSync(path.join(bin, 'gcloud'), 0o755);
+  fs.copyFileSync(path.join(__dirname, 'fixtures', 'release08', 'curl-stub.sh'), path.join(bin, 'curl')); fs.chmodSync(path.join(bin, 'curl'), 0o755); fs.mkdirSync(path.join(d, 'oci')); fs.writeFileSync(path.join(d, 'oci', sha(MANI_A)), MANI_A); fs.writeFileSync(path.join(d, 'oci', sha(MANI_B)), MANI_B);
   return { home, d, run: (script, args, env = {}, input) => spawnSync('bash', [path.join(S, script), ...args], { input, encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, STUB_DIR: d, ...env } }), calls: () => (fs.existsSync(path.join(d, 'calls.log')) ? fs.readFileSync(path.join(d, 'calls.log'), 'utf8') : '') };
 }
 const APIREF = `${REPO}/bizgenie-api@${NAD}`, BRREF = `${REPO}/bizgenie-studio-bridge@${NBD}`;
@@ -43,9 +47,9 @@ test('an identical template passes the comparison and deploys with no traffic', 
 const EXPECTED_CHECKS = ['preflight before auth (204)', 'foreign origin refused (403)', 'no token on a read (401)', 'generic bootstrap stays closed (403)', 'campaign/asset writes stay closed (403)', 'workspace permission ACTIVE: unauthenticated request reaches auth (401, not 403)', 'authenticated read through bridge -> new API -> database (200)', 'authenticated response carries the recorded Fairway project fingerprint'];
 const SCOPE_EV = 'https://github.com/shirrie01/bizgenie-api/issues/191#issuecomment-7178370682', ROLLBACK_EV = 'https://github.com/shirrie01/bizgenie-api/issues/191#issuecomment-7178371363', APPR_EV = 'https://github.com/shirrie01/bizgenie-api/issues/191#issuecomment-7175314064';
 function readyToShift(over = {}) {
-  const w = world({ preTagged: true, ...(over.world || {}) }); const st = { apiRevision: NEWA, apiDigest: NAD, bridgeRevision: NEWB, bridgeDigest: NBD, bridgeTag: 'a0-dfd49116', evTag: EVTAG, evTagRevision: NEWA, evReconciliation: EVR, evBridgeReconciliation: BEV, evApproval: APPR_EV, evScope: SCOPE_EV, evRollback: ROLLBACK_EV, ...(over.state || {}) };
+  const w = world({ preTagged: true, ...(over.world || {}) }); const st = { apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, bridgeRevision: NEWB, bridgeDigest: NBD, bridgeParentDigest: NBD, bridgeTag: 'a0-dfd49116', evTag: EVTAG, evTagRevision: NEWA, evReconciliation: EVR, evBridgeReconciliation: BEV, evApproval: APPR_EV, evScope: SCOPE_EV, evRollback: ROLLBACK_EV, ...(over.state || {}) };
   fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify(st));
-  const ev = { revision: NEWB, digest: NBD, tag: 'a0-dfd49116', apiRevision: NEWA, authenticatedRead: true, checks: EXPECTED_CHECKS.map((name) => ({ name, result: 'PASS' })), apiDigest: NAD, evTag: EVTAG, passedAt: Math.floor(Date.now() / 1000), ...(over.ev || {}) };
+  const ev = { revision: NEWB, digest: NBD, parentDigest: NBD, apiParentDigest: NAD, tag: 'a0-dfd49116', apiRevision: NEWA, authenticatedRead: true, checks: EXPECTED_CHECKS.map((name) => ({ name, result: 'PASS' })), apiDigest: NAD, apiParentDigest: NAD, evTag: EVTAG, passedAt: Math.floor(Date.now() / 1000), ...(over.ev || {}) };
   if (!over.noEvidence) fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-smoke-evidence.json'), JSON.stringify(ev));
   const env = { BRIDGE_REF: BRREF, A0_CONFIRM_REVISION: NEWB, ...(over.env || {}) }; return { w, r: () => w.run('a0-deploy.sh', ['shift-bridge'], env) };
 }
@@ -60,7 +64,7 @@ test('shift-bridge with complete fresh evidence shifts by exact revision (never 
   const res = r(); assert.strictEqual(res.status, 0, out(res)); assert.match(w.calls(), new RegExp(`update-traffic bizgenie-studio-bridge-staging .*--to-revisions=${NEWB}=100`)); assert.doesNotMatch(w.calls(), /--to-tags/);
 });
 test('smoke: an empty token is refused and no evidence is written', { skip: !haveTools || !have('curl') }, () => {
-  const w = world({ preTagged: true }); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD, evTag: EVTAG, bridgeRevision: NEWB, bridgeDigest: NBD }));
+  const w = world({ preTagged: true }); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, evTag: EVTAG, bridgeRevision: NEWB, bridgeDigest: NBD, bridgeParentDigest: NBD }));
   fs.writeFileSync(path.join(w.home, 'bin', 'curl'), '#!/bin/sh\nprev=; for a in "$@"; do case "$prev" in -w) fmt=1;; esac; prev=$a; done\ncase "$*" in *"-X OPTIONS"*"foreign"*) printf 403;; *"-X OPTIONS"*) printf 204;; *"-X POST"*"bootstrap"*|*"-X POST"*"uploads"*) printf 403;; *"-X POST"*) printf 401;; *) printf 401;; esac\n'); fs.chmodSync(path.join(w.home, 'bin', 'curl'), 0o755);
   const r = w.run('a0-smoke.sh', [], {}, '\n'); assert.notStrictEqual(r.status, 0); assert.match(out(r), /mandatory/); assert.ok(!fs.existsSync(path.join(w.home, '.bg-private', 'a0-smoke-evidence.json')));
 });
@@ -90,7 +94,7 @@ test('digest normalization: wrong, malformed, uppercase, short and missing live 
   }
 });
 test('digest normalization: a new revision whose live digest differs from the reference is refused after deploy; matching full-reference digests pass', { skip: !haveTools }, () => {
-  let w = world(); setLiveDigest(w, NEWA, `${REPO}/bizgenie-api@sha256:${'9'.repeat(64)}`); let r = w.run('a0-deploy.sh', ['api'], { API_REF: APIREF }); assert.notStrictEqual(r.status, 0); assert.match(out(r), /differs from API_REF/);
+  let w = world(); setLiveDigest(w, NEWA, `${REPO}/bizgenie-api@sha256:${'9'.repeat(64)}`); let r = w.run('a0-deploy.sh', ['api'], { API_REF: APIREF }); assert.notStrictEqual(r.status, 0); assert.match(out(r), /differs from the verified runtime digest of API_REF/);
   w = world(); setLiveDigest(w, NEWA, `${REPO}/bizgenie-api@${NAD}`); r = w.run('a0-deploy.sh', ['api'], { API_REF: APIREF }); assert.strictEqual(r.status, 0, out(r));
 });
 test('digest normalization in shift-bridge: live full-reference digest of the A0 revision must equal the accepted digest', { skip: !haveTools }, () => {
@@ -127,7 +131,7 @@ test('reconciliation: any other content, extra drift or a changed value is refus
   for (const [name, [s, v]] of Object.entries(bad)) { const { w, r } = recon(s, v); assert.notStrictEqual(r.status, 0, name); assert.match(r.stderr, /STOP:/, name); assert.doesNotMatch(w.calls(), /run deploy/, name); assert.doesNotMatch(out(r), /literal/, name); }
 });
 test('reconciliation never applies to the bridge: the same differences are refused there', { skip: !haveTools }, () => {
-  const w = world({ svcEnv: [ENVSTG, DB, ISO(), NEWREF()], revEnv: [ENVSTG, DB, OLDREF()], preTagged: 'api' }); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD })); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-bridge-env.yaml'), a0Yaml()); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-manifest.json'), JSON.stringify({ baseProfile: { environment: { ...a0Values(), PORT: '8080' } } }));
+  const w = world({ svcEnv: [ENVSTG, DB, ISO(), NEWREF()], revEnv: [ENVSTG, DB, OLDREF()], preTagged: 'api' }); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD })); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-bridge-env.yaml'), a0Yaml()); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-manifest.json'), JSON.stringify({ baseProfile: { environment: { ...a0Values(), PORT: '8080' } } }));
   const r = w.run('a0-deploy.sh', ['bridge'], { BRIDGE_REF: BRREF, EV_RECONCILIATION: EVR, EV_TAG: EVTAG, EV_SCOPE, EV_ROLLBACK, EV_BRIDGE_RECONCILIATION: BEV, ...IDENT }); assert.notStrictEqual(r.status, 0); assert.match(out(r), /template differs/); assert.doesNotMatch(w.calls(), /run deploy/);
 });
 test('check-templates is read-only and reports both services', { skip: !haveTools }, () => {
@@ -162,7 +166,7 @@ function bridgeWorld(mut = {}) {
   const w = world({ svcEnv: tmplEnv, revEnv: servEnv, preTagged: 'api' }); const sf = path.join(w.d, 'svc-bizgenie-studio-bridge-staging.json'), rf = path.join(w.d, `rev-${BB}.json`);
   const S = JSON.parse(fs.readFileSync(sf, 'utf8')), R = JSON.parse(fs.readFileSync(rf, 'utf8')); S.spec.template.spec.containers[0].name = 'bridge-latest'; R.spec.containers[0].name = 'bridge-serving';
   if (mut.svc) mut.svc(S); if (mut.rev) mut.rev(R); fs.writeFileSync(sf, JSON.stringify(S)); fs.writeFileSync(rf, JSON.stringify(R));
-  const yaml = mut.yaml ?? a0Yaml(); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD, ...(mut.state || {}) })); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-bridge-env.yaml'), yaml);
+  const yaml = mut.yaml ?? a0Yaml(); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, ...(mut.state || {}) })); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-bridge-env.yaml'), yaml);
   if (mut.manifest !== false) { let env = {}; try { env = Object.fromEntries(yaml.trim().split('\n').map((l) => [l.slice(0, l.indexOf(': ')), JSON.parse(l.slice(l.indexOf(': ') + 2))])); } catch { /* malformed */ } fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-manifest.json'), JSON.stringify(mut.manifest ?? { baseProfile: { environment: { ...env, PORT: '8080' } } })); }
   const nf = path.join(w.d, `rev-${NEWB}.json`), N = JSON.parse(fs.readFileSync(nf, 'utf8')); try { N.spec.containers[0].env = Object.entries(Object.fromEntries(yaml.trim().split('\n').map((l) => [l.slice(0, l.indexOf(': ')), JSON.parse(l.slice(l.indexOf(': ') + 2))]))).map(([name, value]) => ({ name, value })); } catch { /* malformed file tests */ } if (mut.liveEnv) mut.liveEnv(N); fs.writeFileSync(nf, JSON.stringify(N));
   return { w, run: (env = {}) => w.run('a0-deploy.sh', ['bridge'], { BRIDGE_REF: BRREF, ...IDENT, EV_TAG: EVTAG, EV_SCOPE, EV_ROLLBACK, EV_RECONCILIATION: EVR, EV_BRIDGE_RECONCILIATION: BEV, ...env }) };
@@ -255,7 +259,7 @@ test('secret-safe output: no private value, token or id reaches stdout/stderr or
 // ---- Phase 2: partial API deployment recovery ----
 const apiWorld = (opts = {}) => { const w = world({ preTagged: opts.preTagged }); if (opts.state) fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify(opts.state)); if (opts.mut) { const f = path.join(w.d, 'svc-bizgenie-api-staging.json'); const j = JSON.parse(fs.readFileSync(f, 'utf8')); opts.mut(j); fs.writeFileSync(f, JSON.stringify(j)); } if (opts.revlist !== undefined) fs.writeFileSync(path.join(w.d, 'revlist-bizgenie-api-staging.txt'), opts.revlist); return { w, run: () => w.run('a0-deploy.sh', ['api'], { API_REF: APIREF, EV_RECONCILIATION: EVR }) }; };
 test('resume: an existing tagged API revision with the accepted digest is adopted without a second deploy', { skip: !haveTools }, () => {
-  for (const state of [undefined, { apiRevision: NEWA, apiDigest: NAD, baseApiRevision: BA }]) { const { w, run } = apiWorld({ preTagged: 'api', state }); const r = run(); assert.strictEqual(r.status, 0, out(r)); assert.match(out(r), /RESUMING from this verified checkpoint/); assert.doesNotMatch(w.calls(), /run deploy|update-traffic/); }
+  for (const state of [undefined, { apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, baseApiRevision: BA }]) { const { w, run } = apiWorld({ preTagged: 'api', state }); const r = run(); assert.strictEqual(r.status, 0, out(r)); assert.match(out(r), /RESUMING from this verified checkpoint/); assert.doesNotMatch(w.calls(), /run deploy|update-traffic/); }
 });
 test('resume: a tag on a different image, on the baseline, on a non-Ready or traffic-carrying revision, or conflicting state is refused', { skip: !haveTools }, () => {
   const mutations = {
@@ -266,13 +270,13 @@ test('resume: a tag on a different image, on the baseline, on a non-Ready or tra
     servingDrift: (w) => { const f = path.join(w.d, 'svc-bizgenie-api-staging.json'); const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.status.traffic[0].revisionName = 'bizgenie-api-staging-00099-zzz'; j.status.latestReadyRevisionName = 'bizgenie-api-staging-00099-zzz'; fs.writeFileSync(f, JSON.stringify(j)); },
   };
   for (const [name, m] of Object.entries(mutations)) { const { w, run } = apiWorld({ preTagged: 'api' }); m(w); const r = run(); assert.notStrictEqual(r.status, 0, name); assert.match(r.stderr, /STOP:/, name); assert.doesNotMatch(w.calls(), /run deploy|update-traffic/, name); }
-  for (const [name, state] of Object.entries({ otherRevision: { apiRevision: 'bizgenie-api-staging-00001-aaa', apiDigest: NAD }, otherBaseline: { apiRevision: NEWA, apiDigest: NAD, baseApiRevision: 'bizgenie-api-staging-00001-aaa' } })) { const { w, run } = apiWorld({ preTagged: 'api', state }); const r = run(); assert.notStrictEqual(r.status, 0, name); assert.match(r.stderr, /CONFLICT/, name); assert.doesNotMatch(w.calls(), /run deploy/, name); }
+  for (const [name, state] of Object.entries({ otherRevision: { apiRevision: 'bizgenie-api-staging-00001-aaa', apiDigest: NAD, apiParentDigest: NAD }, otherBaseline: { apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, baseApiRevision: 'bizgenie-api-staging-00001-aaa' } })) { const { w, run } = apiWorld({ preTagged: 'api', state }); const r = run(); assert.notStrictEqual(r.status, 0, name); assert.match(r.stderr, /CONFLICT/, name); assert.doesNotMatch(w.calls(), /run deploy/, name); }
 });
 test('resume: after a failed deploy an untagged or unrecognised revision stops a redeploy; a stale attempt is rejected; a clean failed attempt may be retried once verified', { skip: !haveTools }, () => {
   const started = new Date(Date.now() - 60000).toISOString().replace(/\.\d+Z$/, 'Z'), old = new Date(Date.now() - 3 * 86400000).toISOString().replace(/\.\d+Z$/, 'Z');
   let a = apiWorld({ state: { apiDeployStartedAt: started, apiRevisionsBefore: `${BA} `, baseApiRevision: BA }, revlist: `${BA}\n${NEWA}\n` }); let r = a.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /UNTAGGED\/unrecognised revision/); assert.doesNotMatch(a.w.calls(), /run deploy/);
   a = apiWorld({ state: { apiDeployStartedAt: old, apiRevisionsBefore: `${BA} ` }, revlist: `${BA}\n` }); r = a.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /STALE/); assert.doesNotMatch(a.w.calls(), /run deploy/);
-  a = apiWorld({ state: { apiRevision: NEWA, apiDigest: NAD } }); r = a.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /CONFLICT/); assert.doesNotMatch(a.w.calls(), /run deploy/);
+  a = apiWorld({ state: { apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD } }); r = a.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /CONFLICT/); assert.doesNotMatch(a.w.calls(), /run deploy/);
   a = apiWorld({ state: { apiDeployStartedAt: started, apiRevisionsBefore: `${BA} `, baseApiRevision: BA }, revlist: `${BA}\n` }); r = a.run(); assert.strictEqual(r.status, 0, out(r)); assert.strictEqual((a.w.calls().match(/run deploy/g) || []).length, 1);
 });
 test('resume: a first run records the revision snapshot, then a second run adopts the result instead of redeploying', { skip: !haveTools }, () => {
@@ -291,7 +295,7 @@ test('bridge resume: an existing tagged bridge revision is adopted only when its
 
 // ---- smoke: mandatory authenticated read, identity and secret safety ----
 function smokeWorld({ code = '200', body, state } = {}) {
-  const w = world({ preTagged: true }); const PROJ = 'project-sentinel-55'; fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify(state || { apiRevision: NEWA, apiDigest: NAD, evTag: EVTAG, bridgeRevision: NEWB, bridgeDigest: NBD }));
+  const w = world({ preTagged: true }); const PROJ = 'project-sentinel-55'; fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify(state || { apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, evTag: EVTAG, bridgeRevision: NEWB, bridgeDigest: NBD, bridgeParentDigest: NBD }));
   fs.copyFileSync(path.join(__dirname, 'fixtures', 'release08', 'curl-stub.sh'), path.join(w.home, 'bin', 'curl')); fs.chmodSync(path.join(w.home, 'bin', 'curl'), 0o755);
   fs.writeFileSync(path.join(w.d, 'auth-code'), code); fs.writeFileSync(path.join(w.d, 'auth-body'), body === undefined ? JSON.stringify({ workspaces: [{ tenant_id: 't', project_id: PROJ, brand_id: 'b' }] }) : body);
   return { w, PROJ, run: (token = 'TOKEN-SENTINEL-abc123') => w.run('a0-smoke.sh', [], { EXPECT_PROJECT_H: sha8(PROJ) }, token + '\n'), evid: () => path.join(w.home, '.bg-private', 'a0-smoke-evidence.json') };
@@ -306,8 +310,8 @@ test('smoke: wrong status, wrong identity, non-JSON body, empty token or a tag o
   const cases = { unauthorised: smokeWorld({ code: '401' }), noIdentity: smokeWorld({ body: JSON.stringify({ workspaces: [{ project_id: 'someone-else' }] }) }), notJson: smokeWorld({ body: '<html>200 OK</html>' }), emptyBody: smokeWorld({ body: '' }), serverError: smokeWorld({ code: '500' }) };
   for (const [name, c] of Object.entries(cases)) { const r = c.run(); assert.notStrictEqual(r.status, 0, name); assert.ok(!fs.existsSync(c.evid()), name); }
   const e = smokeWorld(); assert.notStrictEqual(e.run('').status, 0); assert.ok(!fs.existsSync(e.evid()));
-  const d = smokeWorld({ state: { apiRevision: NEWA, apiDigest: NAD, evTag: EVTAG, bridgeRevision: 'bizgenie-studio-bridge-staging-00099-zzz', bridgeDigest: NBD } }); const r = d.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /does not point at the deployed A0 revision/); assert.ok(!fs.existsSync(d.evid()));
-  const g = smokeWorld({ state: { apiRevision: NEWA, apiDigest: NAD, evTag: EVTAG, bridgeRevision: NEWB, bridgeDigest: 'sha256:' + '1'.repeat(64) } }); const r2 = g.run(); assert.notStrictEqual(r2.status, 0); assert.match(r2.stderr, /live digest/); assert.ok(!fs.existsSync(g.evid()));
+  const d = smokeWorld({ state: { apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, evTag: EVTAG, bridgeRevision: 'bizgenie-studio-bridge-staging-00099-zzz', bridgeDigest: NBD, bridgeParentDigest: NBD } }); const r = d.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /does not point at the deployed A0 revision/); assert.ok(!fs.existsSync(d.evid()));
+  const g = smokeWorld({ state: { apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, evTag: EVTAG, bridgeRevision: NEWB, bridgeDigest: 'sha256:' + '1'.repeat(64) } }); const r2 = g.run(); assert.notStrictEqual(r2.status, 0); assert.match(r2.stderr, /live digest/); assert.ok(!fs.existsSync(g.evid()));
 });
 
 // ---- Codex REQUEST CHANGES (older head) re-checked on the current head: reproduced, fixed, regression-tested ----
@@ -376,7 +380,7 @@ test('P2-D: attempts are journaled before any mutation, failed attempts are not 
   // earlier PASS evidence and bridge checkpoint are invalidated by ANY new attempt, even one that fails immediately
   const earlyFailures = { badEnvFile: { yaml: a0Yaml({ BG_BRIDGE_ALLOW_WRITES: 'true' }) }, noEvTag: { env: { EV_TAG: '' } }, malformedYaml: { yaml: 'garbage\n' }, templateDrift: { svc: (S) => { S.spec.template.spec.serviceAccountName = 'other@x'; } } };
   for (const [name, c] of Object.entries(earlyFailures)) {
-    const { w, run } = bridgeWorld(c); const f = path.join(w.home, '.bg-private'); fs.writeFileSync(path.join(f, 'a0-smoke-evidence.json'), JSON.stringify({ revision: NEWB, passedAt: Math.floor(Date.now() / 1000) })); fs.writeFileSync(path.join(f, 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD, bridgeRevision: NEWB, bridgeDigest: NBD, evTag: EVTAG, evTagRevision: NEWA, evReconciliation: EVR, evBridgeReconciliation: BEV }));
+    const { w, run } = bridgeWorld(c); const f = path.join(w.home, '.bg-private'); fs.writeFileSync(path.join(f, 'a0-smoke-evidence.json'), JSON.stringify({ revision: NEWB, passedAt: Math.floor(Date.now() / 1000) })); fs.writeFileSync(path.join(f, 'a0-state.json'), JSON.stringify({ apiRevision: NEWA, apiDigest: NAD, apiParentDigest: NAD, bridgeRevision: NEWB, bridgeDigest: NBD, bridgeParentDigest: NBD, evTag: EVTAG, evTagRevision: NEWA, evReconciliation: EVR, evBridgeReconciliation: BEV }));
     const r = run(c.env || {}); assert.notStrictEqual(r.status, 0, name); assert.ok(!fs.existsSync(path.join(f, 'a0-smoke-evidence.json')), `${name}: stale smoke evidence survived`); const st = JSON.parse(fs.readFileSync(path.join(f, 'a0-state.json'), 'utf8')); assert.ok(!st.bridgeRevision, `${name}: old bridge checkpoint survived`);
   }
   // a failed bridge deploy command leaves no checkpoint and no evidence
@@ -771,4 +775,87 @@ test('the single founder file is generated from the tested sources and passes a 
   for (const f of ['a0-prepare.sh', 'a0-deploy.sh', 'a0-smoke.sh', 'a2-scanner-gate.sh', 'a0-founder-run.sh']) assert.strictEqual(spawnSync('bash', ['-n', path.join(S, f)]).status, 0, f);
   assert.match(before, new RegExp('bizgenie-api@sha256:af4814e7eaef97a8f46925c6738492f8649ee14038d8e9705dbb72e03604d952')); assert.match(before, /bizgenie-studio-bridge@sha256:5cfdc9a2c4ba86676a1d1f365f3edc493cf039ea7829265e80f4a5a679b1667f/);
   assert.doesNotMatch(before, /--to-tags/);
+});
+
+// ======== OCI index -> runtime digest (P0, #191 comment 7244136713): Cloud Run reports the linux/amd64 child of an approved image INDEX ========
+const mkIndex = (children, mediaType = 'application/vnd.oci.image.index.v1+json') => JSON.stringify({ schemaVersion: 2, mediaType, manifests: children });
+const MANI_CHILD = imgManifest('api-amd64'), MANI_ATT = imgManifest('api-attestation'); const CHD = 'sha256:' + sha(MANI_CHILD), ATD = 'sha256:' + sha(MANI_ATT);
+const dsc = (digest, size, os, arch, mt = 'application/vnd.oci.image.manifest.v1+json', extra = {}) => ({ mediaType: mt, digest, size, platform: { architecture: arch, os, ...extra } });
+const AMD = () => dsc(CHD, MANI_CHILD.length, 'linux', 'amd64'), ATT = () => dsc(ATD, MANI_ATT.length, 'unknown', 'unknown');
+// An index world: the approved API_REF is the INDEX digest; the revision (like live Cloud Run) reports the child digest.
+function indexWorld({ index = mkIndex([AMD(), ATT()]), extra = {}, revDigest = CHD, preTagged = 'api', bodies = {} } = {}) {
+  const w = world({ preTagged }); const hex = sha(index); const IDX = 'sha256:' + hex; fs.writeFileSync(path.join(w.d, 'oci', hex), index); fs.writeFileSync(path.join(w.d, 'oci', sha(MANI_CHILD)), MANI_CHILD); fs.writeFileSync(path.join(w.d, 'oci', sha(MANI_ATT)), MANI_ATT);
+  for (const [h, b] of Object.entries(bodies)) fs.writeFileSync(path.join(w.d, 'oci', h), b);
+  const f = path.join(w.d, `rev-${NEWA}.json`); const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.status.imageDigest = `${REPO}/bizgenie-api@${revDigest}`; fs.writeFileSync(f, JSON.stringify(j));
+  return { w, IDX, REF: `${REPO}/bizgenie-api@${IDX}`, run: (env = {}) => w.run('a0-deploy.sh', ['api'], { API_REF: `${REPO}/bizgenie-api@${IDX}`, EV_RECONCILIATION: EVR, ...extra, ...env }) };
+}
+const stateOf = (w) => JSON.parse(fs.readFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), 'utf8'));
+test('OCI: an approved index whose revision reports the unique linux/amd64 child is ADOPTED without redeploy, recording both digests; the unknown/unknown attestation entry is ignored', { skip: !haveTools }, () => {
+  const x = indexWorld(); const r = x.run(); assert.strictEqual(r.status, 0, out(r)); assert.doesNotMatch(x.w.calls(), /run deploy/, 'existing tagged revision must be adopted, not redeployed'); assert.match(out(r), /RESUMING from this verified checkpoint \(no deploy\)/);
+  const st = stateOf(x.w); assert.strictEqual(st.apiParentDigest, x.IDX); assert.strictEqual(st.apiDigest, CHD); assert.notStrictEqual(st.apiDigest, st.apiParentDigest); assert.match(out(r), new RegExp(`approved_parent=${x.IDX} runtime_digest=${CHD}`));
+  assert.doesNotMatch(out(r) + x.w.calls(), /REGISTRY-TOKEN-SENTINEL/); assert.doesNotMatch(fs.readFileSync(path.join(x.w.d, 'curl-argv.log'), 'utf8'), /REGISTRY-TOKEN-SENTINEL/, 'the token goes through stdin, never argv');
+  assert.match(fs.readFileSync(path.join(x.w.d, 'curl-argv.log'), 'utf8'), /^-q /m, 'curl -q first');
+});
+test('OCI: a fresh deploy of an index reference passes the index to Cloud Run and verifies the child afterwards', { skip: !haveTools }, () => {
+  const x = indexWorld({ preTagged: false }); const r = x.run(); assert.strictEqual(r.status, 0, out(r)); assert.match(x.w.calls(), new RegExp(`run deploy bizgenie-api-staging .*--image=${x.REF.replace(/[/.]/g, '\\$&')} .*--no-traffic`)); assert.strictEqual(stateOf(x.w).apiDigest, CHD);
+});
+test('OCI: the revision reporting the INDEX digest, the attestation digest or any other digest instead of the child is refused (no arbitrary digest difference)', { skip: !haveTools }, () => {
+  for (const [name, rd] of Object.entries({ index: null, attestation: ATD, other: 'sha256:' + '9'.repeat(64), parentOfOther: NAD })) { const probe = indexWorld(); const x = indexWorld({ revDigest: rd === null ? probe.IDX : rd }); const r = x.run(); assert.notStrictEqual(r.status, 0, name); assert.match(r.stderr, /differs from the verified runtime digest|DIFFERENT image/, name); assert.doesNotMatch(x.w.calls(), /run deploy/, name); assert.ok(!fs.existsSync(path.join(x.w.home, '.bg-private', 'a0-state.json')) || !stateOf(x.w).apiDigest, name + ': no accepted digest recorded'); }
+});
+test('OCI: an index with no, two or a malformed linux/amd64 child, a wrong platform, a malformed descriptor, a nested index, duplicate digests or bad bytes is refused before any deploy or adoption', { skip: !haveTools }, () => {
+  const bad = {
+    noAmd64: mkIndex([ATT(), dsc(CHD, 10, 'linux', 'arm64')]), twoAmd64: mkIndex([AMD(), dsc(ATD, 10, 'linux', 'amd64')]), duplicateDigest: mkIndex([AMD(), dsc(CHD, 10, 'linux', 'arm64')]), variantOnly: mkIndex([dsc(CHD, 10, 'linux', 'amd64', undefined, { variant: 'v2' })]), windows: mkIndex([dsc(CHD, 10, 'windows', 'amd64')]),
+    empty: mkIndex([]), notArray: JSON.stringify({ schemaVersion: 2, manifests: {} }), badDigest: mkIndex([dsc('sha256:XYZ', 10, 'linux', 'amd64')]), uppercase: mkIndex([dsc(CHD.toUpperCase().replace('SHA256', 'sha256'), 10, 'linux', 'amd64')]), zeroSize: mkIndex([dsc(CHD, 0, 'linux', 'amd64')]), fractionalSize: mkIndex([dsc(CHD, 1.5, 'linux', 'amd64')]),
+    badEntry: mkIndex([AMD(), 'x']), badMediaType: mkIndex([dsc(CHD, 10, 'linux', 'amd64', 'text/plain')]), nestedIndexChild: mkIndex([dsc(CHD, 10, 'linux', 'amd64', 'application/vnd.oci.image.index.v1+json')]), platformNotObject: mkIndex([{ ...AMD(), platform: 'linux/amd64' }]),
+    wrongSchema: JSON.stringify({ schemaVersion: 1, mediaType: 'application/vnd.oci.image.index.v1+json', manifests: [AMD()] }), wrongMediaType: mkIndex([AMD()], 'application/json'), indexWithLayers: JSON.stringify({ schemaVersion: 2, manifests: [AMD()], layers: [{}], config: {} }), notJson: 'not json', unrelated: JSON.stringify({ hello: 'world' }),
+  };
+  for (const [name, body] of Object.entries(bad)) { const x = indexWorld({ index: body }); const r = x.run(); assert.notStrictEqual(r.status, 0, name); assert.match(r.stderr, /STOP:/, name); assert.doesNotMatch(x.w.calls(), /run deploy/, name); assert.ok(!fs.existsSync(path.join(x.w.home, '.bg-private', 'a0-state.json')) || !stateOf(x.w).apiDigest, name); }
+});
+test('OCI: missing, wrong-byte, mismatched-hash and non-image child manifests are refused; unavailable registry, token or HTTP failure refuses', { skip: !haveTools }, () => {
+  let x = indexWorld(); fs.rmSync(path.join(x.w.d, 'oci', sha(MANI_CHILD))); let r = x.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /OCI_MANIFEST_HTTP_404|could not be read/); assert.doesNotMatch(x.w.calls(), /run deploy/);
+  x = indexWorld(); fs.writeFileSync(path.join(x.w.d, 'oci', sha(MANI_CHILD)), MANI_CHILD + ' '); r = x.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /BYTES_DO_NOT_MATCH_DIGEST/);
+  const idxBytes = mkIndex([AMD()]); x = indexWorld({ index: idxBytes }); fs.writeFileSync(path.join(x.w.d, 'oci', sha(idxBytes)), idxBytes + '\n'); r = x.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /BYTES_DO_NOT_MATCH_DIGEST/);
+  const idxOfIdx = mkIndex([AMD()]); const nested = mkIndex([dsc('sha256:' + sha(idxOfIdx), idxOfIdx.length, 'linux', 'amd64')]); x = indexWorld({ index: nested, bodies: { [sha(idxOfIdx)]: idxOfIdx } }); r = x.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /CHILD_IS_NOT_AN_IMAGE_MANIFEST|NOT_AN_ACCEPTABLE/); assert.doesNotMatch(x.w.calls(), /run deploy/);
+  x = indexWorld(); const g = path.join(x.w.home, 'bin', 'gcloud'); fs.writeFileSync(g, fs.readFileSync(g, 'utf8').replace(' "auth print-access-token"*) echo REGISTRY-TOKEN-SENTINEL;;', ' "auth print-access-token"*) exit 1;;')); r = x.run(); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /OCI_TOKEN_UNAVAILABLE/); assert.doesNotMatch(x.w.calls(), /run deploy/);
+  x = indexWorld(); fs.rmSync(path.join(x.w.d, 'oci', x.IDX.slice(7))); r = x.run(); assert.notStrictEqual(r.status, 0); assert.doesNotMatch(x.w.calls(), /run deploy/);
+});
+test('OCI: a single-image manifest is accepted with parent == runtime; a Docker manifest list is resolved like an OCI index; malformed single manifests are refused', { skip: !haveTools }, () => {
+  const ok = world({ preTagged: 'api' }); let r = ok.run('a0-deploy.sh', ['api'], { API_REF: APIREF, EV_RECONCILIATION: EVR }); assert.strictEqual(r.status, 0, out(r)); const st = JSON.parse(fs.readFileSync(path.join(ok.home, '.bg-private', 'a0-state.json'), 'utf8')); assert.strictEqual(st.apiDigest, NAD); assert.strictEqual(st.apiParentDigest, NAD);
+  const list = mkIndex([dsc(CHD, MANI_CHILD.length, 'linux', 'amd64', 'application/vnd.docker.distribution.manifest.v2+json')], 'application/vnd.docker.distribution.manifest.list.v2+json'); const x = indexWorld({ index: list }); r = x.run(); assert.strictEqual(r.status, 0, out(r)); assert.strictEqual(stateOf(x.w).apiDigest, CHD);
+  for (const [name, body] of Object.entries({ noLayers: JSON.stringify({ schemaVersion: 2, config: {}, layers: [] }), noConfig: JSON.stringify({ schemaVersion: 2, layers: [{}] }), both: JSON.stringify({ schemaVersion: 2, config: {}, layers: [{}], manifests: [] }), wrongType: JSON.stringify({ schemaVersion: 2, mediaType: 'text/plain', config: {}, layers: [{}] }) })) {
+    const w = world({ preTagged: 'api' }); const h = sha(body); fs.writeFileSync(path.join(w.d, 'oci', h), body); const f = path.join(w.d, `rev-${NEWA}.json`); const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.status.imageDigest = `${REPO}/x@sha256:${h}`; fs.writeFileSync(f, JSON.stringify(j));
+    const rr = w.run('a0-deploy.sh', ['api'], { API_REF: `${REPO}/bizgenie-api@sha256:${h}`, EV_RECONCILIATION: EVR }); assert.notStrictEqual(rr.status, 0, name); assert.match(rr.stderr, /NOT_AN_ACCEPTABLE/, name);
+  }
+});
+test('OCI: a malformed or foreign API_REF/BRIDGE_REF is refused by the resolver itself (host, shape, digest)', { skip: !haveTools }, () => {
+  for (const ref of [`evil.example/bizgenie-backend/cloud-run-source-deploy/bizgenie-api@${NAD}`, `${REPO}/bizgenie-api:latest`, `${REPO}/bizgenie-api@sha256:ABC`, `${REPO}/bizgenie-api@${NAD}x`, `${REPO}/../bizgenie-api@${NAD}`, '']) {
+    const r = spawnSync('bash', ['-c', `. "${path.join(S, 'a0-oci.sh')}"; oci_resolve "$1"`, '_', ref], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: os.tmpdir() } }); assert.notStrictEqual(r.status, 0, ref); assert.match(r.stderr, /OCI_REFERENCE_MALFORMED/, ref);
+  }
+});
+test('OCI: bridge image — an index reference is resolved before the bridge deploy; the state keeps parent and runtime; the shift re-resolves and refuses any change', { skip: !haveTools || !have('curl') }, () => {
+  const s = readyToShift(); const w = s.w;
+  // turn the approved bridge reference into an index whose child is what the (already deployed) bridge revision reports
+  const BCH = imgManifest('bridge-amd64'), bch = 'sha256:' + sha(BCH); const bidx = mkIndex([dsc(bch, BCH.length, 'linux', 'amd64'), dsc(ATD, MANI_ATT.length, 'unknown', 'unknown')]); const bidxD = 'sha256:' + sha(bidx);
+  for (const [h, b] of [[sha(BCH), BCH], [sha(bidx), bidx], [sha(MANI_ATT), MANI_ATT]]) fs.writeFileSync(path.join(w.d, 'oci', h), b);
+  const st = JSON.parse(fs.readFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), 'utf8')); assert.ok(st.bridgeParentDigest);
+  const idxRef = `${REPO}/bizgenie-studio-bridge@${bidxD}`; const f = path.join(w.d, `rev-${NEWB}.json`); const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.status.imageDigest = `${REPO}/x@${bch}`; fs.writeFileSync(f, JSON.stringify(j));
+  const setState = (o) => fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-state.json'), JSON.stringify({ ...st, ...o }));
+  setState({ bridgeDigest: bch, bridgeParentDigest: bidxD }); const ev = JSON.parse(fs.readFileSync(path.join(w.home, '.bg-private', 'a0-smoke-evidence.json'), 'utf8')); fs.writeFileSync(path.join(w.home, '.bg-private', 'a0-smoke-evidence.json'), JSON.stringify({ ...ev, digest: bch, parentDigest: bidxD, passedAt: Math.floor(Date.now() / 1000) }));
+  const shift = (ref) => w.run('a0-deploy.sh', ['shift-bridge'], { BRIDGE_REF: ref, A0_CONFIRM_REVISION: NEWB });
+  let r = shift(`${REPO}/bizgenie-studio-bridge@${NBD}`); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /differ from the deployed A0 state/); assert.doesNotMatch(w.calls(), /update-traffic/);
+  setState({ bridgeDigest: bch, bridgeParentDigest: NBD }); r = shift(idxRef); assert.notStrictEqual(r.status, 0, 'parent in the state must be the approved index'); assert.doesNotMatch(w.calls(), /update-traffic/);
+  setState({ bridgeDigest: bch, bridgeParentDigest: bidxD }); fs.writeFileSync(path.join(w.d, 'traffic-effect.sh'), `#!/bin/sh\njq '.status.traffic=[{revisionName:"${NEWB}",percent:100}] | .status.latestReadyRevisionName="${NEWB}"' "$STUB_DIR/svc-bizgenie-studio-bridge-staging.json" > "$STUB_DIR/x" && mv "$STUB_DIR/x" "$STUB_DIR/svc-bizgenie-studio-bridge-staging.json"\n`); r = shift(idxRef); assert.strictEqual(r.status, 0, out(r)); assert.match(w.calls(), /update-traffic bizgenie-studio-bridge-staging .*--to-revisions=/);
+});
+test('OCI: the smoke evidence records the approved parent and the runtime digest, and the shift refuses evidence whose parent digest differs', { skip: !haveTools || !have('curl') }, () => {
+  const s = smokeWorld(); const r = s.run(); assert.strictEqual(r.status, 0, out(r)); const e = JSON.parse(fs.readFileSync(s.evid(), 'utf8')); assert.match(e.parentDigest, /^sha256:[a-f0-9]{64}$/); assert.match(e.apiParentDigest, /^sha256:[a-f0-9]{64}$/); assert.match(e.digest, /^sha256:[a-f0-9]{64}$/);
+  const t = readyToShift(); const evf = path.join(t.w.home, '.bg-private', 'a0-smoke-evidence.json'); const ev = JSON.parse(fs.readFileSync(evf, 'utf8')); fs.writeFileSync(evf, JSON.stringify({ ...ev, parentDigest: 'sha256:' + '7'.repeat(64) })); const rr = t.w.run('a0-deploy.sh', ['shift-bridge'], { BRIDGE_REF: BRREF, A0_CONFIRM_REVISION: NEWB }); assert.notStrictEqual(rr.status, 0); assert.doesNotMatch(t.w.calls(), /update-traffic/);
+  const st = path.join(s.w.home, '.bg-private', 'a0-state.json'); const sj = JSON.parse(fs.readFileSync(st, 'utf8')); delete sj.bridgeParentDigest; fs.writeFileSync(st, JSON.stringify(sj)); const rs = s.run(); assert.notStrictEqual(rs.status, 0); assert.match(rs.stderr, /approved parent digests/);
+});
+test('OCI: rollback digest verification stays strict — the recorded step7/00029 digests are still compared by exact equality, never resolved or loosened', { skip: !haveTools }, () => {
+  const w = world({ preTagged: 'api' }); const f = path.join(w.d, `rev-${BA}.json`); const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.status.imageDigest = `${REPO}/x@sha256:${'3'.repeat(64)}`; fs.writeFileSync(f, JSON.stringify(j)); const r = w.run('a0-deploy.sh', ['api'], { API_REF: APIREF, EV_RECONCILIATION: EVR }); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /rollback revision digest differs/); assert.doesNotMatch(w.calls(), /run deploy/);
+  const s = fs.readFileSync(path.join(S, 'a0-deploy.sh'), 'utf8'); assert.match(s, /\[ "\$\(revdigest "\$BASE_BRIDGE_REV"\)" = "\$BASE_BRIDGE_DIGEST" \]/); assert.match(s, /\[ "\$\(revdigest "\$BASE_API_REV"\)" = "\$BASE_API_DIGEST" \]/);
+});
+test('OCI: prepare resolves both approved references and compares the new API revision with the verified RUNTIME digest', { skip: !haveTools }, () => {
+  const p = fs.readFileSync(path.join(S, 'a0-prepare.sh'), 'utf8'); assert.match(p, /RES=\$\(resolve_ref "\$API_REF"\); resolve_ref "\$BRIDGE_REF" >\/dev\/null; \[ "\$\(dig_of "\$NEW_API_REVISION"\)" = "\$\{RES#\* \}" \]/); assert.doesNotMatch(p, /dig_of "\$NEW_API_REVISION"\)" = "\$\{API_REF##\*@\}"/);
+  const m = fs.readFileSync(path.join(S, 'a0-run.main.sh'), 'utf8'); assert.match(m, /oci_resolve "\$ref"/); const b = fs.readFileSync(path.join(S, 'a0-founder-run.sh'), 'utf8'); assert.match(b, /a0-oci\.sh/); assert.match(b, /oci_resolve\(\)/);
 });

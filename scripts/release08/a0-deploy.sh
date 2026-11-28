@@ -10,6 +10,9 @@ BASE_BRIDGE_REV=bizgenie-studio-bridge-staging-step7-c023184c; BASE_BRIDGE_DIGES
 BASE_API_REV=bizgenie-api-staging-00029-wtc; BASE_API_DIGEST=sha256:e443d4bc136c79080f6535f78a7fb72a03d69a6ea39b91473ee3d84e240f7ae2
 PRIV="$HOME/.bg-private"; STATE="$PRIV/a0-state.json"; EVID="$PRIV/a0-smoke-evidence.json"; MAX_EVIDENCE_AGE=${MAX_EVIDENCE_AGE:-3600}
 die() { echo "STOP: $*" >&2; exit 1; }
+# Approved image reference -> (immutable parent digest, runtime digest Cloud Run reports): identical for a single-image manifest, the unique linux/amd64 child for an OCI/Docker index (a0-oci.sh). Every digest comparison below is made against the RUNTIME digest; the parent is kept alongside it in the state and evidence.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/a0-oci.sh"
+resolve_ref() { local r; r=$(oci_resolve "$1") || die "the approved image $1 could not be resolved to a verified runtime digest (see the STOP line above): nothing is deployed or adopted"; [[ "$r" =~ ^sha256:[a-f0-9]{64}\ sha256:[a-f0-9]{64}$ ]] || die "the digest resolver returned an unexpected result"; printf '%s' "$r"; }
 # Every metadata read captures the output, checks the exit status and prints NOTHING when the command failed (a command can print complete JSON and still exit nonzero).
 describe() { local o; o=$(gcloud run services describe "$1" --project="$P" --region="$R" --format=json) || return 1; printf '%s' "$o"; }
 revjson() { local o; o=$(gcloud run revisions describe "$1" --project="$P" --region="$R" --format=json) || return 1; printf '%s' "$o"; }
@@ -277,14 +280,14 @@ write_state() { umask 077; mkdir -p "$PRIV"; jq -n --arg k "$1" --arg v "$2" '{(
 case "${1:-}" in
  api)
   refuse_if_indeterminate; invalidate_downstream
-  : "${API_REF:?export API_REF (E1 output)}"; D="${API_REF##*@}"; J=$(read_svc "$API_SVC") || die "cannot read the API service"; [ "$(serving "$J")" = "$BASE_API_REV" ] || die "API serving revision drifted"
+  : "${API_REF:?export API_REF (E1 output)}"; RES=$(resolve_ref "$API_REF"); DP=${RES% *}; D=${RES#* }; J=$(read_svc "$API_SVC") || die "cannot read the API service"; [ "$(serving "$J")" = "$BASE_API_REV" ] || die "API serving revision drifted"
   [ "$(revdigest "$BASE_API_REV")" = "$BASE_API_DIGEST" ] || die "the API rollback revision digest differs from the recorded one (or could not be read)"
   NEW=$(existing_tag "$J" "$D" "$BASE_API_REV"); SREV=$(state_get apiRevision); SSTART=$(state_get apiDeployStartedAt); SBEFORE=$(state_get apiRevisionsBefore); NOWREVS=$(list_revisions "$API_SVC") || die "the revision list command failed: no conclusion drawn"; need_baseline_in "$NOWREVS" "$BASE_API_REV"
   if [ -n "$SSTART" ] && [ $(( $(date +%s) - $(epoch_of "$SSTART") )) -gt "$MAX_STATE_AGE" ] && [ -z "$NEW" ]; then die "a previous API deployment attempt ($SSTART) is older than ${MAX_STATE_AGE}s and left no verifiable tagged revision: STALE state. Inspect the service read-only; only after review remove $STATE by hand"; fi
   if [ -n "$NEW" ]; then
     [ -z "$SREV" ] || [ "$SREV" = "$NEW" ] || die "CONFLICT: the state records API revision $SREV but tag $TAG points at $NEW: do not continue"
     [ -z "$(state_get baseApiRevision)" ] || [ "$(state_get baseApiRevision)" = "$BASE_API_REV" ] || die "CONFLICT: the state was written against a different baseline"
-    echo "tag $TAG already points at $NEW with the accepted digest, Ready and 0% traffic: RESUMING from this verified checkpoint (no deploy)"
+    echo "tag $TAG already points at $NEW with the accepted runtime digest, Ready and 0% traffic: RESUMING from this verified checkpoint (no deploy)"
   else
     [ -z "$SREV" ] || die "CONFLICT: the state records API revision $SREV but tag $TAG is no longer on any revision: do not redeploy; inspect read-only"
     if [ -n "$SBEFORE" ]; then for r in $NOWREVS; do case " $SBEFORE " in *" $r "*) ;; *) die "a previous attempt left an UNTAGGED/unrecognised revision ($r): inspect it read-only, do not redeploy";; esac; done; fi
@@ -295,12 +298,12 @@ case "${1:-}" in
     J=$(read_svc "$API_SVC") || die "cannot read the API service after the deploy"; NEW=$(tag_revision "$J" "$TAG"); [ -n "$NEW" ] && [ "$NEW" != "$AMBIGUOUS_TAG" ] || die "tagged revision not found or ambiguous"
   fi
   [ "$(serving "$J")" = "$BASE_API_REV" ] || die "SERVING TRAFFIC CHANGED: roll back with: gcloud run services update-traffic $API_SVC --to-revisions=$BASE_API_REV=100 --project=$P --region=$R"
-  [ "$(revdigest "$NEW")" = "$D" ] || die "new API revision digest differs from API_REF"; NJ=$(read_rev "$NEW") || die "cannot read the new API revision"; ready "$NJ" || die "new API revision is not Ready"
-  write_state apiRevision "$NEW"; write_state apiDigest "$D"; write_state apiVerifiedAt "$(date -u +%FT%TZ)"
-  echo "NEW_API_REVISION=$NEW  NEW_API_TAG=$TAG  digest=$D"; echo "traffic unchanged (still $BASE_API_REV). Post the readback in #191 (EV_TAG), then run a0-prepare.sh.";;
+  [ "$(revdigest "$NEW")" = "$D" ] || die "new API revision runtime digest differs from the verified runtime digest of API_REF"; NJ=$(read_rev "$NEW") || die "cannot read the new API revision"; ready "$NJ" || die "new API revision is not Ready"
+  write_state apiRevision "$NEW"; write_state apiDigest "$D"; write_state apiParentDigest "$DP"; write_state apiVerifiedAt "$(date -u +%FT%TZ)"
+  echo "NEW_API_REVISION=$NEW  NEW_API_TAG=$TAG  approved_parent=$DP runtime_digest=$D"; echo "traffic unchanged (still $BASE_API_REV). Post the readback in #191 (EV_TAG), then run a0-prepare.sh.";;
  bridge)
   refuse_if_indeterminate; invalidate_downstream
-  : "${BRIDGE_REF:?export BRIDGE_REF}"; BD="${BRIDGE_REF##*@}"; Y="$PRIV/a0-bridge-env.yaml"; [ -s "$Y" ] || die "run a0-prepare.sh first ($Y missing)"; [ -s "$STATE" ] || die "state file missing: run 'a0-deploy.sh api' first"
+  : "${BRIDGE_REF:?export BRIDGE_REF}"; RES=$(resolve_ref "$BRIDGE_REF"); BDP=${RES% *}; BD=${RES#* }; Y="$PRIV/a0-bridge-env.yaml"; [ -s "$Y" ] || die "run a0-prepare.sh first ($Y missing)"; [ -s "$STATE" ] || die "state file missing: run 'a0-deploy.sh api' first"
   APIREV=$(jq -r '.apiRevision // ""' "$STATE"); APIDIG=$(jq -r '.apiDigest // ""' "$STATE"); [ -n "$APIREV" ] && [ -n "$APIDIG" ] || die "state has no accepted API revision"
   verify_api_tag "$APIREV" "$APIDIG"
   require_evidence
@@ -319,11 +322,11 @@ case "${1:-}" in
     J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service after the deploy"; NEW=$(tag_revision "$J" "$TAG"); [ -n "$NEW" ] && [ "$NEW" != "$AMBIGUOUS_TAG" ] || die "tagged bridge revision not found or ambiguous"
   fi
   [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "SERVING TRAFFIC CHANGED: run: bash a0-deploy.sh rollback-bridge"
-  [ "$(revdigest "$NEW")" = "$BD" ] || die "new bridge revision digest differs from BRIDGE_REF"
+  [ "$(revdigest "$NEW")" = "$BD" ] || die "new bridge revision runtime digest differs from the verified runtime digest of BRIDGE_REF"
   RJ=$(read_rev "$NEW") || die "cannot read the bridge revision"; ready "$RJ" || die "the bridge revision is not Ready"
   env_equals_file "$RJ" "$Y" || die "the bridge revision's environment is not exactly the validated A0 file"
   [ "$(jq -r '[.spec.containers[0].env[]? | select(.name == "BG_BRIDGE_REVISION") | .value][0] // ""' <<<"$RJ")" = "$APIREV" ] || die "the bridge is not pinned to the accepted API revision $APIREV"
-  write_state bridgeRevision "$NEW"; write_state bridgeDigest "$BD"; write_state bridgeTag "$TAG"; write_state evTag "$EV_TAG"; write_state evTagRevision "$APIREV"; write_state evReconciliation "$EV_RECONCILIATION"; write_state evBridgeReconciliation "$EV_BRIDGE_RECONCILIATION"; write_state evApproval "$EV_APPROVAL"; write_state evScope "$EV_SCOPE"; write_state evRollback "$EV_ROLLBACK"; rm -f "$EVID"
+  write_state bridgeRevision "$NEW"; write_state bridgeDigest "$BD"; write_state bridgeParentDigest "$BDP"; write_state bridgeTag "$TAG"; write_state evTag "$EV_TAG"; write_state evTagRevision "$APIREV"; write_state evReconciliation "$EV_RECONCILIATION"; write_state evBridgeReconciliation "$EV_BRIDGE_RECONCILIATION"; write_state evApproval "$EV_APPROVAL"; write_state evScope "$EV_SCOPE"; write_state evRollback "$EV_ROLLBACK"; rm -f "$EVID"
   echo "bridge A0 revision $NEW deployed under tag $TAG with 0% traffic; serving still $BASE_BRIDGE_REV. Next: bash a0-smoke.sh (mandatory), then shift-bridge.";;
  shift-bridge)
   refuse_if_indeterminate
@@ -332,10 +335,10 @@ case "${1:-}" in
   REV=$(jq -r .bridgeRevision "$STATE"); DIG=$(jq -r .bridgeDigest "$STATE"); APIREV=$(jq -r .apiRevision "$STATE")
   [ -n "$REV" ] && [ -n "$DIG" ] && [ -n "$APIREV" ] || die "no verified bridge checkpoint in the state: the last attempt did not complete"
   [ "$A0_CONFIRM_REVISION" = "$REV" ] || die "A0_CONFIRM_REVISION does not equal the accepted revision"
-  [ "$DIG" = "${BRIDGE_REF##*@}" ] || die "accepted digest (BRIDGE_REF) differs from the deployed A0 digest"
+  RES=$(resolve_ref "$BRIDGE_REF"); [ "${RES#* }" = "$DIG" ] && [ "${RES% *}" = "$(state_get bridgeParentDigest)" ] || die "the verified approved digests of BRIDGE_REF (parent and runtime) differ from the deployed A0 state"
   NAMES=$(printf '%s\n' "${SMOKE_CHECKS[@]}" | jq -R . | jq -sc .)
-  NOW=$(date +%s); jq -e --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$(jq -r '.apiDigest // ""' "$STATE")" --arg evtag "$(state_get evTag)" --argjson names "$NAMES" --argjson now "$NOW" --argjson max "$MAX_EVIDENCE_AGE" \
-    '.revision == $rev and .digest == $dig and .tag == $tag and .apiRevision == $api and .apiDigest == $apidig and .evTag == $evtag and .authenticatedRead == true and ([.checks[]?.name] | sort) == ($names | sort) and (.checks | all(.result == "PASS")) and ($now - .passedAt) >= 0 and ($now - .passedAt) <= $max' "$EVID" >/dev/null \
+  NOW=$(date +%s); jq -e --arg rev "$REV" --arg dig "$DIG" --arg tag "$TAG" --arg api "$APIREV" --arg apidig "$(jq -r '.apiDigest // ""' "$STATE")" --arg bpar "$(state_get bridgeParentDigest)" --arg apar "$(state_get apiParentDigest)" --arg evtag "$(state_get evTag)" --argjson names "$NAMES" --argjson now "$NOW" --argjson max "$MAX_EVIDENCE_AGE" \
+    '.revision == $rev and .digest == $dig and .parentDigest == $bpar and .apiParentDigest == $apar and .tag == $tag and .apiRevision == $api and .apiDigest == $apidig and .evTag == $evtag and .authenticatedRead == true and ([.checks[]?.name] | sort) == ($names | sort) and (.checks | all(.result == "PASS")) and ($now - .passedAt) >= 0 and ($now - .passedAt) <= $max' "$EVID" >/dev/null \
     || die "smoke evidence does not cover this exact revision/digest, is incomplete (the authenticated read is mandatory), failed, or is older than ${MAX_EVIDENCE_AGE}s: rerun a0-smoke.sh"
   J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service"; [ "$(tag_revision "$J" "$TAG")" = "$REV" ] || die "tag $TAG no longer points at $REV"
   [ "$(serving "$J")" = "$BASE_BRIDGE_REV" ] || die "bridge serving revision drifted since the smoke test"
