@@ -678,6 +678,8 @@ case "$CMD" in
   export REF_TAG=$(jq -r '.evTag // ""' "$PRIV/a0-state.json") REF_PROVENANCE=$(askv "existing E1 build/provenance evidence comment") REF_POOL=$(askv "existing accepted database-pool evidence comment (R1-02)") REF_AUTH=$(askv "existing accepted Auth-admin provisioner evidence comment (R1-02a)")
   export REF_CAMPAIGN_BINDING=$(askv "existing accepted campaign binding evidence comment (R2)") REF_CAMPAIGN_REPOSITORY=$(askv "existing accepted campaign repository evidence comment (R2)")
   export TENANT_ID=$(ask "Fonzo tenant id (the founder owner tenant)") PROJECT_ID=$(ask "Fonzo project id") BRAND_ID=$(ask "Fonzo brand id")
+  # Accepted A0 fingerprints (#191 7257364613): founder-owner tenant 7129d2ba, Fonzo project 1e34d928, Fonzo brand b65f0d4f. The entered scope must hash to exactly these; nothing is written otherwise.
+  [ "$(h8 "$TENANT_ID")" = "${EXPECT_TENANT_H:-7129d2ba}" ] && [ "$(h8 "$PROJECT_ID")" = "${EXPECT_FONZO_PROJECT_H:-1e34d928}" ] && [ "$(h8 "$BRAND_ID")" = "${EXPECT_FONZO_BRAND_H:-b65f0d4f}" ] || die "the entered tenant/project/brand do not match the accepted Fonzo fingerprints: nothing was written"
   export SRC_SHA="$API_SHA" IMAGE="$BRIDGE_REF" PROFILE
   if [ "$PROFILE" = A1 ]; then
     export C_NAME=$(askv "Campaign name") C_GOAL=$(askv "Campaign goal") C_TZ=$(askv "Display timezone (IANA, e.g. Europe/London)")

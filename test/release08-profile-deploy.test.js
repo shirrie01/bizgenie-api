@@ -145,3 +145,10 @@ test('OCI: a bridge revision reporting the index or any other digest, a bad inde
     w = world(profile); assert.strictEqual(w.deploy('bridge').status, 0); assert.strictEqual(w.smoke().status, 0); const ev = JSON.parse(fs.readFileSync(w.evid(), 'utf8')); fs.writeFileSync(w.evid(), JSON.stringify({ ...ev, parentDigest: 'sha256:' + '7'.repeat(64) })); r = w.deploy('shift-bridge', { PROFILE_CONFIRM_REVISION: NEWB }); assert.notStrictEqual(r.status, 0, 'evidence parent mismatch'); assert.doesNotMatch(w.calls(), /update-traffic/);
   }
 });
+test('prepare pins the accepted Fonzo scope: the entered tenant/project/brand must hash to the accepted fingerprints before anything is written', { skip: !tools }, () => {
+  const m = fs.readFileSync(path.join(S, 'profile-run.main.sh'), 'utf8'); const line = m.split('\n').find((l) => /do not match the accepted Fonzo fingerprints/.test(l)); assert.ok(line, 'pin check present'); assert.ok(m.indexOf(line) < m.indexOf('INPUT=$(jq -n'), 'pin precedes any input/profile construction');
+  const probe = (t, p, b) => spawnSync('bash', ['-c', `die() { echo "STOP: $*"; exit 1; }; h8() { printf %s "$1" | sha256sum | cut -c1-8; }; TENANT_ID=$1 PROJECT_ID=$2 BRAND_ID=$3; ${line.trim()}; echo PINNED`, '_', t, p, b], { encoding: 'utf8', env: { PATH: process.env.PATH, EXPECT_TENANT_H: h8('tenant-x'), EXPECT_FONZO_PROJECT_H: h8('proj-x'), EXPECT_FONZO_BRAND_H: h8('brand-x') } });
+  assert.match(probe('tenant-x', 'proj-x', 'brand-x').stdout, /PINNED/);
+  for (const bad of [['tenant-y', 'proj-x', 'brand-x'], ['tenant-x', 'proj-y', 'brand-x'], ['tenant-x', 'proj-x', 'brand-y'], ['', '', '']]) { const r = probe(...bad); assert.notStrictEqual(r.status, 0); assert.match(r.stdout, /accepted Fonzo fingerprints/); assert.doesNotMatch(r.stdout, /PINNED/); }
+  assert.match(m, /1e34d928/); assert.match(m, /b65f0d4f/); assert.match(m, /7129d2ba/);
+});

@@ -1,5 +1,7 @@
 # BG-RELEASE08 — Founder execution sequence (A0 → A1 → A2 → WEB)
 
+UPDATE 29 Nov 2026: A0 is accepted and live (#191 7257364613: bridge `00006-def` serves 100%, Fonzo workspace created). The A1 operator sequence for the existing Fonzo workspace is `docs/launch/BG_RELEASE08_A1_ACTIVATION_RUNBOOK.md`; it supersedes the A0-gating wording below (rows 0-2 are complete). The text below is retained as the original plan.
+
 Status: SOURCE PREPARATION ONLY. Nothing here has been run against cloud. No approval records are issued by this document. Independent A0 delta acceptance (API #270 head `d0d3463c`) and `EV_BRIDGE_RECONCILIATION` remain OUTSTANDING; A1 must not start before both are recorded in Mission Control #191. Public and paid launch remain NO-GO; Sprint10C HOLD; E3/D5 deferred.
 
 ## Design
