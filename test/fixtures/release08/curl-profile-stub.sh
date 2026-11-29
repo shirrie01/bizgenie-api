@@ -9,8 +9,10 @@ if [ "$auth" = 1 ]; then cat > "$STUB_DIR/curl-stdin.log"; [ -n "$out" ] && cp "
 all="$*"; PIN="${STUB_PINNED_CAMPAIGN:-}"
 case "$all" in
  *"-X OPTIONS"*foreign*) printf 403;; *"-X OPTIONS"*) printf 204;;
- *"-X POST"*"/customer/workspace/bootstrap"*|*"-X POST"*"/customer/assets/uploads"*|*"-X POST"*"/customer/workspace/brands"*|*"-X POST"*"/customer/generation-quotes"*) printf 403;;
- *"-X POST"*"/customer/campaigns/00000000-0000-4000-8000-000000000000/content-items"*) printf 403;;
+ *"-X POST"*"/customer/workspace/bootstrap"*) printf 401;;   # founder onboarding admits the route to authentication (only the founder identity passes it)
+ *"-X POST"*"/customer/assets/uploads"*|*"-X POST"*"/customer/workspace/brands"*|*"-X POST"*"/customer/generation-quotes"*) printf 403;;
+ *"-X POST"*"/customer/campaigns/00000000-0000-4000-8000-000000000000/content-items"*) [ -n "${STUB_DRAFT_OPEN:-}" ] && printf 401 || printf 403;;
+ *"-X POST"*"/customer/campaigns "*|*"-X POST"*"/customer/campaigns -"*) printf 401;;
  *"-X POST"*"/customer/campaigns/$PIN/content-items"*) [ -n "$PIN" ] && printf 401 || printf 403;;
  *"-X POST"*"/customer/campaign-recommendations"*) printf 401;;
  *) printf 401;;

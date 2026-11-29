@@ -56,7 +56,13 @@ Hidden prompts: Fonzo tenant, project and brand ids. They must hash to exactly `
 ```bash
 cd ~/a1 && bash profile-founder-run.sh A1 run
 ```
-Prompts for the three new evidence URLs, resolves the approved bridge image read-only (parent and runtime digest), checks the template, deploys a tagged **no-traffic** bridge revision `a1-dfd49116` with exactly the validated env file (replaced, not inherited), and runs the profile smoke. The smoke asserts: preflight 204, foreign origin 403, no token 401, bootstrap/uploads/additional-workspace/generation closed 403, unpinned campaign-draft path closed 403, recommendations permission ACTIVE (401 without a token), the authenticated `GET /customer/workspace` 200 on the tagged URL carrying the Fonzo project fingerprint, and the canonical destination checks. Stops at CHECKPOINT with traffic unshifted. The token prompt validates JWT shape before any request. If the authenticated read fails, run the reviewed read-only auth diagnostic (#191) before any retry; do not shift.
+Prompts for the three new evidence URLs, resolves the approved bridge image read-only (parent and runtime digest), checks the template, deploys a tagged **no-traffic** bridge revision `a1-dfd49116` with exactly the validated env file (replaced, not inherited), and runs the profile smoke. The smoke asserts: preflight 204, foreign origin 403, no token 401, uploads/additional-workspace/generation closed 403, unpinned campaign-draft path closed 403 (A1), bootstrap admitted to authentication only for the pinned founder identity (unauthenticated 401: founder onboarding legitimately moves this route from 403 to 401; other identities stay 403 and the API makes it a no-op for a founder with existing workspaces — proven by `test/studio-bridge-a1-route-gates.test.js`), recommendations and campaign-root permissions ACTIVE (401 without a token), the authenticated `GET /customer/workspace` 200 on the tagged URL carrying the Fonzo project fingerprint, and the canonical destination checks. Stops at CHECKPOINT with traffic unshifted. The token prompt validates JWT shape before any request. If the authenticated read fails, run the reviewed read-only auth diagnostic (#191) before any retry; do not shift.
+
+### 3.4a Smoke-only continuation against an existing deployed A1 revision (no deployment, no template check)
+Use after a smoke failure that was corrected in the runner, or to repeat the smoke. It requires the A1 state written by the bridge step and re-verifies destination, runtime digest, traffic, Fonzo scope and the tag before the token prompt; evidence is written only if every check passes. The token is shape-checked (three base64url parts, JSON header with `alg`, JSON payload) before it is placed in any curl configuration; otherwise it stops with fixed reasons and sends nothing.
+```bash
+cd ~/a1 && bash profile-founder-run.sh A1 smoke
+```
 
 ### 3.5 Traffic shift (separate founder approval; typed confirmation)
 ```bash

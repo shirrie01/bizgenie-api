@@ -391,8 +391,8 @@ require_profile_evidence() { local a b old; for a in $PROFILE_EVIDENCE; do [[ "$
   for a in $PROFILE_EVIDENCE; do for b in $PROFILE_EVIDENCE; do [ "$a" = "$b" ] || [ "${!a}" != "${!b}" ] || die "$a and $b must be distinct evidence references"; done
     for old in evApproval evScope evRollback evReconciliation evBridgeReconciliation evTag; do [ "$(jq -r --arg k "$old" '.[$k] // ""' "$A0STATE")" != "${!a}" ] || die "$a reuses an A0 evidence reference ($old): a new approval/readback comment is required"; done
     if [ "$PROFILE" = A2 ]; then for old in evProfileApproval evProfileScope evProfileRollback; do case "$a" in EV_PROFILE_*) ;; *) [ "$(jq -r --arg k "$old" '.[$k] // ""' "$PSTATE")" != "${!a}" ] || die "$a reuses an A1 evidence reference";; esac; done; fi; done; }
-if [ "$PROFILE" = A1 ]; then SMOKE_CHECKS=("preflight before auth (204)" "foreign origin refused (403)" "no token on a read (401)" "generic bootstrap stays closed (403)" "campaign/asset writes stay closed (403)" "additional workspace creation stays closed (403)" "generation quotes stay closed (403)" "unpinned campaign draft path stays closed (403)" "founder recommendations permission ACTIVE: unauthenticated request reaches auth (401, not 403)" "authenticated read through bridge -> new API -> database (200)" "authenticated response carries the recorded Fonzo project fingerprint")
-else SMOKE_CHECKS=("preflight before auth (204)" "foreign origin refused (403)" "no token on a read (401)" "generic bootstrap stays closed (403)" "campaign/asset writes stay closed (403)" "additional workspace creation stays closed (403)" "generation quotes stay closed (403)" "unpinned campaign draft path stays closed (403)" "founder recommendations permission ACTIVE: unauthenticated request reaches auth (401, not 403)" "founder draft workflow ACTIVE for the pinned campaign: unauthenticated request reaches auth (401, not 403)" "authenticated read through bridge -> new API -> database (200)" "authenticated response carries the recorded Fonzo project fingerprint"); fi
+if [ "$PROFILE" = A1 ]; then SMOKE_CHECKS=("preflight before auth (204)" "foreign origin refused (403)" "no token on a read (401)" "generic bootstrap admitted only to the founder identity: unauthenticated request reaches auth (401, not 403)" "campaign/asset writes stay closed (403)" "additional workspace creation stays closed (403)" "generation quotes stay closed (403)" "unpinned campaign draft path stays closed (403)" "founder campaign root permission ACTIVE: unauthenticated request reaches auth (401, not 403)" "founder recommendations permission ACTIVE: unauthenticated request reaches auth (401, not 403)" "authenticated read through bridge -> new API -> database (200)" "authenticated response carries the recorded Fonzo project fingerprint")
+else SMOKE_CHECKS=("preflight before auth (204)" "foreign origin refused (403)" "no token on a read (401)" "generic bootstrap admitted only to the founder identity: unauthenticated request reaches auth (401, not 403)" "campaign/asset writes stay closed (403)" "additional workspace creation stays closed (403)" "generation quotes stay closed (403)" "unpinned campaign draft path: unauthenticated request reaches auth (401); the pin is enforced after authentication" "founder campaign root permission ACTIVE: unauthenticated request reaches auth (401, not 403)" "founder recommendations permission ACTIVE: unauthenticated request reaches auth (401, not 403)" "founder draft workflow ACTIVE for the pinned campaign: unauthenticated request reaches auth (401, not 403)" "authenticated read through bridge -> new API -> database (200)" "authenticated response carries the recorded Fonzo project fingerprint"); fi
 # The ONLY names a profile env file may contain, and the exact value of every flag. PORT is reserved by Cloud Run and excluded.
 NAMES_A1="BG_BRIDGE_ALLOW_DRAFT_WORKFLOW BG_BRIDGE_ALLOW_FOUNDER_CAMPAIGN_ROOT BG_BRIDGE_ALLOW_FOUNDER_ONBOARDING BG_BRIDGE_ALLOW_FOUNDER_RECOMMENDATIONS BG_BRIDGE_ALLOW_GENERATION_CONFIRMATION BG_BRIDGE_ALLOW_SOCIAL_WRITES BG_BRIDGE_ALLOW_STRIPE_CHECKOUT BG_BRIDGE_ALLOW_WORKSPACE_BOOTSTRAP BG_BRIDGE_ALLOW_WRITES BG_BRIDGE_AUDIENCE BG_BRIDGE_BIND BG_BRIDGE_FOUNDER_AUTH_USER_ID BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256 BG_BRIDGE_FOUNDER_CAMPAIGN_BRAND_ID BG_BRIDGE_FOUNDER_CAMPAIGN_PROJECT_ID BG_BRIDGE_FOUNDER_CAMPAIGN_TENANT_ID BG_BRIDGE_REVIEW_REF BG_BRIDGE_REVISION BG_BRIDGE_SOURCE_SHA BG_BRIDGE_STUDIO_ORIGIN BG_BRIDGE_TARGET_URL BIZGENIE_ENVIRONMENT SUPABASE_PUBLISHABLE_KEY SUPABASE_URL"
 NAMES_A2="$NAMES_A1 BG_BRIDGE_ALLOW_FOUNDER_COPY_EDITING BG_BRIDGE_ALLOW_FOUNDER_DRAFT_WORKFLOW BG_BRIDGE_FOUNDER_DRAFT_BRAND_ID BG_BRIDGE_FOUNDER_DRAFT_CAMPAIGN_ID BG_BRIDGE_FOUNDER_DRAFT_PROJECT_ID BG_BRIDGE_FOUNDER_DRAFT_TENANT_ID"
@@ -515,7 +515,7 @@ PRIV="$HOME/.bg-private"; STATE="$PRIV/$LC-state.json"; EVID="$PRIV/$LC-smoke-ev
 die() { echo "STOP: $*" >&2; exit 1; }
 [ ! -e "$PRIV/$LC-indeterminate.json" ] || die "INDETERMINATE: an earlier traffic recovery could not be verified; no smoke is allowed until rollback-bridge proves the baseline"
 rm -f "$EVID"   # an earlier PASS must never stay eligible while a new run is incomplete or aborted
-for t in gcloud jq curl sha256sum; do command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"; done
+for t in gcloud jq curl sha256sum base64; do command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"; done
 [ -s "$STATE" ] || die "state file missing: run the profile bridge step first"
 APIDIG=$(jq -r '.apiDigest // ""' "$STATE"); EVTAG=$(jq -r '.evTag // ""' "$STATE"); [[ "$APIDIG" =~ ^sha256:[a-f0-9]{64}$ && -n "$EVTAG" ]] || die "the state lacks the accepted API digest or EV_TAG: run the bridge step first"
 REV=$(jq -r '.bridgeRevision // ""' "$STATE"); DIG=$(jq -r '.bridgeDigest // ""' "$STATE"); APIREV=$(jq -r '.apiRevision // ""' "$STATE"); [ -n "$REV" ] && [ -n "$DIG" ] && [ -n "$APIREV" ] || die "state file incomplete"
@@ -558,17 +558,31 @@ chk() { local name="$1" want="$2" got="$3" res=FAIL; if [ "$got" = "$want" ]; th
 chk "preflight before auth (204)"                         204 "$(code -X OPTIONS "$URL/customer/workspace/brands" -H "Origin: $ORIGIN" -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: authorization,content-type')"
 chk "foreign origin refused (403)"                        403 "$(code -X OPTIONS "$URL/customer/workspace" -H 'Origin: https://foreign.test' -H 'Access-Control-Request-Method: GET')"
 chk "no token on a read (401)"                            401 "$(code "$URL/customer/workspace" -H "Origin: $ORIGIN")"
-chk "generic bootstrap stays closed (403)"                403 "$(code -X POST "$URL/customer/workspace/bootstrap" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
+# With founder onboarding enabled the bridge ADMITS the bootstrap route to authentication for the pinned founder identity only (service.js founderWrite): an unauthenticated request is therefore 401, any other identity 403, and the API makes the call a no-op for a founder who already has workspaces. Proven by test/studio-bridge-a1-route-gates.test.js.
+chk "generic bootstrap admitted only to the founder identity: unauthenticated request reaches auth (401, not 403)" 401 "$(code -X POST "$URL/customer/workspace/bootstrap" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
 chk "campaign/asset writes stay closed (403)"             403 "$(code -X POST "$URL/customer/assets/uploads" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
 chk "additional workspace creation stays closed (403)"    403 "$(code -X POST "$URL/customer/workspace/brands" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
 chk "generation quotes stay closed (403)"                 403 "$(code -X POST "$URL/customer/generation-quotes" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
-chk "unpinned campaign draft path stays closed (403)"     403 "$(code -X POST "$URL/customer/campaigns/00000000-0000-4000-8000-000000000000/content-items" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
+if [ "$PROFILE" = A1 ]; then
+  chk "unpinned campaign draft path stays closed (403)"     403 "$(code -X POST "$URL/customer/campaigns/00000000-0000-4000-8000-000000000000/content-items" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
+else # A2: the draft route is admitted to authentication for any campaign id; the campaign pin is enforced AFTER authentication (404), so an unauthenticated probe cannot tell pinned from unpinned
+  chk "unpinned campaign draft path: unauthenticated request reaches auth (401); the pin is enforced after authentication" 401 "$(code -X POST "$URL/customer/campaigns/00000000-0000-4000-8000-000000000000/content-items" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
+fi
+chk "founder campaign root permission ACTIVE: unauthenticated request reaches auth (401, not 403)" 401 "$(code -X POST "$URL/customer/campaigns" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
 chk "founder recommendations permission ACTIVE: unauthenticated request reaches auth (401, not 403)" 401 "$(code -X POST "$URL/customer/campaign-recommendations" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
 if [ "$PROFILE" = A2 ]; then
   chk "founder draft workflow ACTIVE for the pinned campaign: unauthenticated request reaches auth (401, not 403)" 401 "$(code -X POST "$URL/customer/campaigns/$CAMPAIGN_ID/content-items" -H "Origin: $ORIGIN" -H 'Content-Type: application/json' -d '{}')"
 fi
 read -rs -p "Founder session token (MANDATORY, hidden; used for ONE read-only chain check): " T; echo
 [ -n "$T" ] || die "the authenticated tagged-bridge read is mandatory: no evidence written, traffic cannot shift"
+seg_json() { local s=${1//-/+}; s=${s//_//}; while [ $(( ${#s} % 4 )) -ne 0 ]; do s+==; done; printf %s "$s" | base64 -d 2>/dev/null | jq -e "$2" >/dev/null 2>&1; }
+# Fail closed on a malformed token BEFORE it is placed in a curl config line (a quote, backslash, newline or space could add curl directives): fixed reasons only, nothing sent, no evidence.
+BADT=; addt() { BADT="$BADT $1"; }
+[ -n "$T" ] || addt empty; [ "${#T}" -le 8192 ] || addt too_long; [[ "$T" =~ [[:space:]] ]] && addt has_whitespace; [[ "$T" == *\"* || "$T" == *\'* || "$T" == *\\* ]] && addt has_quote_or_backslash; [[ "$T" =~ ^[Bb]earer ]] && addt starts_with_Bearer
+NONPRINT='[^ -~]'; LC_ALL=C; [[ "$T" =~ $NONPRINT ]] && addt non_ascii_or_control
+[[ "$T" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] || addt not_three_base64url_parts
+if [ -z "$BADT" ]; then IFS=. read -r S1 S2 S3 <<<"$T"; seg_json "$S1" 'type == "object" and (.alg | type == "string" and length > 0)' || addt header_not_json_object_with_alg; seg_json "$S2" 'type == "object"' || addt payload_not_json_object; fi
+[ -z "$BADT" ] || { unset T; die "token shape check FAILED ($BADT ): the token was NOT sent anywhere; no evidence written, traffic cannot shift"; }
 BODY=$(mktemp); trap 'rm -f "$BODY"; unset T' EXIT; chmod 600 "$BODY"
 GOT=$(printf 'header = "Authorization: Bearer %s"\n' "$T" | curl -q -sS --proto =https --max-redirs 0 -m 30 -K - -o "$BODY" -w '%{http_code}' "$URL/customer/workspace" -H "Origin: $ORIGIN" 2>/dev/null || echo 000); unset T
 chk "authenticated read through bridge -> new API -> database (200)" 200 "$GOT"
@@ -667,7 +681,7 @@ BG_EMBED_END_profile_prepare_js
 set -euo pipefail
 export BRIDGE_REF='europe-west1-docker.pkg.dev/bizgenie-backend/cloud-run-source-deploy/bizgenie-studio-bridge@sha256:5cfdc9a2c4ba86676a1d1f365f3edc493cf039ea7829265e80f4a5a679b1667f'
 API_SHA=dfd49116a0fe6bde11dbc25ca4599a03b8046999; P=bizgenie-backend; R=europe-west1; BRIDGE_SVC=bizgenie-studio-bridge-staging
-PROFILE=${1:-}; CMD=${2:-run}; case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-founder-run.sh A1|A2 preflight|prepare|run|shift|rollback" >&2; exit 1;; esac
+PROFILE=${1:-}; CMD=${2:-run}; case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|shift|rollback" >&2; exit 1;; esac
 PRIV="$HOME/.bg-private"; say() { printf '\n######## %s\n' "$*"; }; die() { echo "STOP: $*" >&2; exit 1; }
 for t in gcloud jq curl node sha256sum; do command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"; done
 [ -n "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -1)" ] || die "no active gcloud account"
@@ -721,6 +735,11 @@ case "$CMD" in
   "${DEPLOY[@]}" check-templates; "${DEPLOY[@]}" bridge
   bash "$BG_A0_DIR/profile-smoke.sh" "$PROFILE"
   say "CHECKPOINT — traffic has NOT shifted"; echo "Review the PASS lines, then:   bash profile-founder-run.sh $PROFILE shift"; echo "Log: $BG_A0_LOG";;
+ smoke)
+  say "$PROFILE smoke only, against the EXISTING tagged no-traffic revision (no template check, no deployment): the smoke re-verifies destination, digest, traffic, Fonzo scope and writes fresh evidence only if every check passes"
+  [ -s "$PRIV/$LC-state.json" ] && [ -n "$(jq -r '.bridgeRevision // ""' "$PRIV/$LC-state.json")" ] || die "no deployed $PROFILE revision is recorded in the state: nothing to smoke"
+  bash "$BG_A0_DIR/profile-smoke.sh" "$PROFILE"
+  say "CHECKPOINT — traffic has NOT shifted"; echo "Review the PASS lines, then:   bash profile-founder-run.sh $PROFILE shift"; echo "Log: $BG_A0_LOG";;
  shift)
   say "$PROFILE traffic shift — independently re-verifies revision, digest, profile evidence and fresh smoke evidence"
   jq -r '"accepting bridge revision: \(.bridgeRevision)"' "$PRIV/$LC-state.json"; export PROFILE_CONFIRM_REVISION=$(askv "Type the bridge revision name to accept it")
@@ -729,5 +748,5 @@ case "$CMD" in
   else say "A2 DONE — founder checkpoint"; echo "Now create content items, edit copy, review, approve and schedule in Studio for the pinned campaign. No intake, social or generation is enabled."; fi
   echo "If anything looks wrong:   bash profile-founder-run.sh $PROFILE rollback";;
  rollback) "${DEPLOY[@]}" rollback-bridge;;
- *) die "usage: profile-founder-run.sh A1|A2 preflight|prepare|run|shift|rollback";;
+ *) die "usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|shift|rollback";;
 esac

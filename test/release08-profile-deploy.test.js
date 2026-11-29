@@ -1,6 +1,7 @@
 'use strict';
 // BG-RELEASE08 A1/A2 profile deploy/smoke/shift/rollback against a fixture-driven gcloud and curl stub (no cloud access). Reuses the reviewed A0 library; synthetic identities only.
 const test = require('node:test'); const assert = require('node:assert/strict'); const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path'); const { createHash } = require('node:crypto'); const { spawnSync, execFileSync } = require('node:child_process');
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString('base64url'); const SYN_JWT = b64u({ alg: 'ES256', typ: 'JWT', kid: 'k' }) + '.' + b64u({ sub: 'synthetic-subject', aud: 'authenticated' }) + '.' + 'S'.repeat(43);
 const h8 = (v) => createHash('sha256').update(v).digest('hex').slice(0, 8);
 const FOUNDER = '11111111-1111-4111-8111-111111111111', TENANT = 'tenant_owner_synth', FAIRWAY_PROJECT = 'project_fairway_synth', FAIRWAY_BRAND = 'brand_fairway_synth', FONZO = { tenant_id: TENANT, project_id: 'project_fonzo_synth', brand_id: 'brand_fonzo_synth' }, CAMPAIGN = '33333333-3333-4333-8333-333333333333';
 const IDENT = { EXPECT_TENANT_H: h8(TENANT), EXPECT_PROJECT_H: h8(FAIRWAY_PROJECT), EXPECT_BRAND_H: h8(FAIRWAY_BRAND), EXPECT_FOUNDER_H: h8(FOUNDER) }; Object.assign(process.env, IDENT);
@@ -54,7 +55,7 @@ function world(profile, { mutateInput, mutateYaml, mutateManifest, evOverride, n
   const run = (script, args, env = {}, input) => spawnSync('bash', [path.join(S, script), ...args], { input, encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, STUB_DIR: d, BG_LIB: path.join(S, 'a0-lib.sh'), STUB_PINNED_CAMPAIGN: CAMPAIGN, ...IDENT, ...env } });
   const deploy = (sub, env = {}) => run('profile-deploy.sh', [profile, sub], { BRIDGE_REF: brref, ...evs, ...(evOverride || {}), ...env });
   const calls = () => (fs.existsSync(path.join(d, 'calls.log')) ? fs.readFileSync(path.join(d, 'calls.log'), 'utf8') : '');
-  return { home, d, priv, lc, brref, deploy, run, calls, evs, st: () => JSON.parse(fs.readFileSync(path.join(priv, `${lc}-state.json`), 'utf8')), smoke: () => run('profile-smoke.sh', [profile], {}, 'TOKEN-SENTINEL-xyz\n'), evid: () => path.join(priv, `${lc}-smoke-evidence.json`), svcFile: path.join(d, 'svc-bizgenie-studio-bridge-staging.json') };
+  return { home, d, priv, lc, brref, deploy, run, calls, evs, st: () => JSON.parse(fs.readFileSync(path.join(priv, `${lc}-state.json`), 'utf8')), smoke: (token = SYN_JWT) => run('profile-smoke.sh', [profile], profile === 'A2' ? { STUB_DRAFT_OPEN: '1' } : {}, token + '\n'), evid: () => path.join(priv, `${lc}-smoke-evidence.json`), svcFile: path.join(d, 'svc-bizgenie-studio-bridge-staging.json') };
 }
 const out = (r) => r.stdout + r.stderr;
 const noTrafficOrApi = (w) => assert.doesNotMatch(w.calls(), /update-traffic|run deploy bizgenie-api/);
@@ -95,7 +96,7 @@ test('profile smoke: exact named checks (including profile-permission and Fonzo 
   for (const profile of ['A1', 'A2']) {
     const w = world(profile); assert.strictEqual(w.deploy('bridge').status, 0); const sm = w.smoke(); assert.strictEqual(sm.status, 0, out(sm)); const e = JSON.parse(fs.readFileSync(w.evid(), 'utf8'));
     assert.strictEqual(e.tag, `${w.lc}-dfd49116`); assert.strictEqual(e.revision, NEWB); assert.strictEqual(e.authenticatedRead, true); assert.ok(e.checks.every((c) => c.result === 'PASS')); assert.ok(e.checks.some((c) => /recommendations permission ACTIVE/.test(c.name)) && e.checks.some((c) => /Fonzo project fingerprint/.test(c.name))); assert.strictEqual(e.checks.some((c) => /draft workflow ACTIVE for the pinned campaign/.test(c.name)), profile === 'A2');
-    assert.ok(!out(sm).includes('TOKEN-SENTINEL'));
+    assert.ok(!out(sm).includes(SYN_JWT));
     // shift: success path, with the stub moving traffic exactly
     fs.writeFileSync(path.join(w.d, 'traffic-effect.sh'), `#!/bin/sh\nf="$STUB_DIR/svc-bizgenie-studio-bridge-staging.json"; jq '.status.traffic=[{revisionName:"${NEWB}",percent:100,tag:"${w.lc}-dfd49116",url:"https://${w.lc}-dfd49116---${HOST}"},{revisionName:"${profile === 'A1' ? A0REV : A1REV}",tag:"${profile === 'A1' ? 'a0' : 'a1'}-dfd49116",url:"https://x---${HOST}"}] | .status.latestReadyRevisionName="${NEWB}"' "$f" > "$f.x" && mv "$f.x" "$f"\n`);
     const bad = w.deploy('shift-bridge', { PROFILE_CONFIRM_REVISION: 'wrong' }); assert.notStrictEqual(bad.status, 0); assert.doesNotMatch(w.calls(), /update-traffic/);
@@ -192,4 +193,17 @@ test('isolated launcher: the approved reference survives into `run` (template ch
   assert.doesNotMatch(x.seen(), /EV_APPROVAL=|EV_RECONCILIATION=|LEAKCHECK=|SECRETX=/);
   const x2 = launchWorld({ templateName: true }); const m = x2.launch('run', {}, input, true); assert.notStrictEqual(m.status, 0); assert.match(out(m), /export EV_BRIDGE_RECONCILIATION/); assert.doesNotMatch(x2.calls(), /run deploy|update-traffic/);
   const x3 = launchWorld({ templateName: true }); const d = x3.launch('run', { EV_BRIDGE_RECONCILIATION: ref(101) }, input, true); assert.notStrictEqual(d.status, 0); assert.match(out(d), /must be distinct from EV_PROFILE_APPROVAL/); assert.doesNotMatch(x3.calls(), /run deploy|update-traffic/);
+});
+
+test('smoke token hardening: a malformed or injection-shaped token is refused with fixed reasons BEFORE any authenticated request; no evidence is written and the token is never echoed', { skip: !tools || !have('curl') }, () => {
+  const bad = { quote: 'a"b.c.d', singleQuote: "a'b.c.d", backslash: 'a\\b.c.d', space: SYN_JWT + ' extra', directive: SYN_JWT + '" -o /tmp/x', bearer: 'Bearer ' + SYN_JWT, twoParts: 'aaa.bbb', notJson: 'AAAA.BBBB.CCCC', headerWithoutAlg: b64u({ typ: 'JWT' }) + '.' + b64u({}) + '.' + 'S'.repeat(43), headerArray: b64u([]) + '.' + b64u({}) + '.sig', tooLong: 'a'.repeat(9000), empty: '' };
+  for (const profile of ['A1', 'A2']) { const w = world(profile); assert.strictEqual(w.deploy('bridge').status, 0);
+    for (const [name, tok] of Object.entries(bad)) { fs.rmSync(path.join(w.d, 'curl-stdin.log'), { force: true }); const r = w.smoke(tok); assert.notStrictEqual(r.status, 0, `${profile} ${name}`); assert.match(out(r), /token shape check FAILED|mandatory/, `${profile} ${name}`); assert.ok(!fs.existsSync(w.evid()), `${profile} ${name}: no evidence`); assert.ok(!fs.existsSync(path.join(w.d, 'curl-stdin.log')), `${profile} ${name}: no authenticated request`); if (tok.length > 8) assert.ok(!out(r).includes(tok), `${profile} ${name}: token echoed`); }
+    assert.strictEqual(w.smoke().status, 0, 'a well-formed token still passes'); }
+});
+test('smoke-only continuation (A1 smoke) against the EXISTING deployed revision through the isolated runner: no deployment, no template check, evidence only after every check passes', { skip: !tools || !have('curl') }, () => {
+  const x = launchWorld({ templateName: true }); const b = x.deploy('bridge', { EV_BRIDGE_RECONCILIATION: NEWAPPR }); assert.strictEqual(b.status, 0, out(b)); const before = x.calls().split('\n').filter((l) => /run deploy/.test(l)).length;
+  const r = x.launch('smoke', {}, SYN_JWT + '\n'); assert.strictEqual(r.status, 0, out(r)); assert.match(out(r), /A1 SMOKE: PASS/); const e = JSON.parse(fs.readFileSync(x.evid(), 'utf8')); assert.strictEqual(e.revision, NEWB); assert.ok(e.checks.every((c) => c.result === 'PASS')); assert.strictEqual(e.authenticatedRead, true);
+  assert.strictEqual(x.calls().split('\n').filter((l) => /run deploy/.test(l)).length, before, 'the smoke deployed nothing'); assert.doesNotMatch(x.calls(), /update-traffic/); assert.doesNotMatch(out(r), /TEMPLATE CHECK/);
+  fs.rmSync(path.join(x.priv, 'a1-state.json')); const none = x.launch('smoke', {}, SYN_JWT + '\n'); assert.notStrictEqual(none.status, 0); assert.match(out(none), /nothing to smoke/);
 });

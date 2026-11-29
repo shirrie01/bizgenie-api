@@ -4,7 +4,7 @@
 set -euo pipefail
 export BRIDGE_REF='europe-west1-docker.pkg.dev/bizgenie-backend/cloud-run-source-deploy/bizgenie-studio-bridge@sha256:5cfdc9a2c4ba86676a1d1f365f3edc493cf039ea7829265e80f4a5a679b1667f'
 API_SHA=dfd49116a0fe6bde11dbc25ca4599a03b8046999; P=bizgenie-backend; R=europe-west1; BRIDGE_SVC=bizgenie-studio-bridge-staging
-PROFILE=${1:-}; CMD=${2:-run}; case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-founder-run.sh A1|A2 preflight|prepare|run|shift|rollback" >&2; exit 1;; esac
+PROFILE=${1:-}; CMD=${2:-run}; case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|shift|rollback" >&2; exit 1;; esac
 PRIV="$HOME/.bg-private"; say() { printf '\n######## %s\n' "$*"; }; die() { echo "STOP: $*" >&2; exit 1; }
 for t in gcloud jq curl node sha256sum; do command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"; done
 [ -n "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -1)" ] || die "no active gcloud account"
@@ -58,6 +58,11 @@ case "$CMD" in
   "${DEPLOY[@]}" check-templates; "${DEPLOY[@]}" bridge
   bash "$BG_A0_DIR/profile-smoke.sh" "$PROFILE"
   say "CHECKPOINT — traffic has NOT shifted"; echo "Review the PASS lines, then:   bash profile-founder-run.sh $PROFILE shift"; echo "Log: $BG_A0_LOG";;
+ smoke)
+  say "$PROFILE smoke only, against the EXISTING tagged no-traffic revision (no template check, no deployment): the smoke re-verifies destination, digest, traffic, Fonzo scope and writes fresh evidence only if every check passes"
+  [ -s "$PRIV/$LC-state.json" ] && [ -n "$(jq -r '.bridgeRevision // ""' "$PRIV/$LC-state.json")" ] || die "no deployed $PROFILE revision is recorded in the state: nothing to smoke"
+  bash "$BG_A0_DIR/profile-smoke.sh" "$PROFILE"
+  say "CHECKPOINT — traffic has NOT shifted"; echo "Review the PASS lines, then:   bash profile-founder-run.sh $PROFILE shift"; echo "Log: $BG_A0_LOG";;
  shift)
   say "$PROFILE traffic shift — independently re-verifies revision, digest, profile evidence and fresh smoke evidence"
   jq -r '"accepting bridge revision: \(.bridgeRevision)"' "$PRIV/$LC-state.json"; export PROFILE_CONFIRM_REVISION=$(askv "Type the bridge revision name to accept it")
@@ -66,5 +71,5 @@ case "$CMD" in
   else say "A2 DONE — founder checkpoint"; echo "Now create content items, edit copy, review, approve and schedule in Studio for the pinned campaign. No intake, social or generation is enabled."; fi
   echo "If anything looks wrong:   bash profile-founder-run.sh $PROFILE rollback";;
  rollback) "${DEPLOY[@]}" rollback-bridge;;
- *) die "usage: profile-founder-run.sh A1|A2 preflight|prepare|run|shift|rollback";;
+ *) die "usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|shift|rollback";;
 esac
