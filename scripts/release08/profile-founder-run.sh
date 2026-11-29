@@ -5,7 +5,9 @@ set -euo pipefail
 if [ -z "${BG_A0_ISOLATED:-}" ]; then
   umask 077; mkdir -p "$HOME/.bg-private/logs"; LOG="$HOME/.bg-private/logs/profile-$(date -u +%Y%m%dT%H%M%SZ).log"; : > "$LOG"
   echo "log file: $LOG"
-  set +e; env -i HOME="$HOME" PATH="$PATH" TERM="${TERM:-dumb}" LANG=C.UTF-8 ${CLOUDSDK_CONFIG:+CLOUDSDK_CONFIG="$CLOUDSDK_CONFIG"} BG_A0_ISOLATED=1 BG_A0_LOG="$LOG" bash --noprofile --norc "$0" "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; exit "$rc"
+  # The ONE approved evidence reference that must cross the isolation boundary: the founder's #191 bridge-reconciliation approval (container-name only; see profile-deploy.sh). Validated here, passed explicitly, nothing else is inherited.
+  if [ -n "${EV_BRIDGE_RECONCILIATION:-}" ] && ! [[ "$EV_BRIDGE_RECONCILIATION" =~ ^https://github\.com/shirrie01/bizgenie-api/issues/191#issuecomment-[0-9]+$ ]]; then echo "STOP: EV_BRIDGE_RECONCILIATION is not a #191 issue-comment URL: nothing was run" >&2; exit 1; fi
+  set +e; env -i HOME="$HOME" PATH="$PATH" TERM="${TERM:-dumb}" LANG=C.UTF-8 ${CLOUDSDK_CONFIG:+CLOUDSDK_CONFIG="$CLOUDSDK_CONFIG"} ${EV_BRIDGE_RECONCILIATION:+EV_BRIDGE_RECONCILIATION="$EV_BRIDGE_RECONCILIATION"} BG_A0_ISOLATED=1 BG_A0_LOG="$LOG" bash --noprofile --norc "$0" "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; exit "$rc"
 fi
 BG_A0_DIR=$(mktemp -d); chmod 700 "$BG_A0_DIR"; trap 'rm -rf "$BG_A0_DIR"' EXIT; export BG_A0_DIR
 cat > "$BG_A0_DIR/a0-oci.sh" <<'BG_EMBED_END_a0_oci_sh'
@@ -376,6 +378,15 @@ verify_api_tag() { [ -n "$1" ] && [[ "$2" =~ ^sha256:[a-f0-9]{64}$ ]] || die "no
   av=$(read_rev "$1") || die "cannot read API revision $1"; ready "$av" || die "API revision $1 is not Ready"; }
 # Evidence: new, valid, pairwise distinct #191 comment URLs, none of them reused from the six A0 references (or from the previous stage).
 if [ "$PROFILE" = A1 ]; then PROFILE_EVIDENCE="EV_PROFILE_APPROVAL EV_PROFILE_SCOPE EV_PROFILE_ROLLBACK"; else PROFILE_EVIDENCE="EV_PROFILE_APPROVAL EV_PROFILE_SCOPE EV_PROFILE_ROLLBACK EV_DRAFT_APPROVAL EV_DRAFT_BINDING EV_DRAFT_ROLLBACK"; fi
+# Strict template comparison for A1/A2. The reviewed A0 comparator in reconcile-bridge mode would also accept the eight historical A0 environment differences; here that list is emptied, so the ONLY accepted
+# difference is the unnamed latest-template container versus the named serving container (founder approval EV_BRIDGE_RECONCILIATION, #191; single plain container, no sidecars, no volumes, HTTP/1 port 8080 still enforced).
+# The approval reference must be a #191 comment URL (checked by the comparator) and distinct from every other evidence reference of this stage and of A0.
+profile_template_matches() { local o x; REVIEWED_BRIDGE_ENV=""
+  if [ -n "${EV_BRIDGE_RECONCILIATION:-}" ]; then
+    for o in $PROFILE_EVIDENCE; do [ "$EV_BRIDGE_RECONCILIATION" != "${!o:-}" ] || die "EV_BRIDGE_RECONCILIATION must be distinct from $o"; done
+    for x in evApproval evScope evRollback evReconciliation evBridgeReconciliation evTag; do [ "$(jq -r --arg k "$x" '.[$k] // ""' "$A0STATE")" != "$EV_BRIDGE_RECONCILIATION" ] || die "EV_BRIDGE_RECONCILIATION reuses the A0 evidence reference $x: a new approval for this stage is required"; done
+  fi
+  template_matches_serving "$BRIDGE_SVC" "$BASE_BRIDGE_REV" reconcile-bridge; }
 require_profile_evidence() { local a b old; for a in $PROFILE_EVIDENCE; do [[ "${!a:-}" =~ $COMMENT_RE ]] || die "$a is required and must be a #191 issue-comment URL"; done
   for a in $PROFILE_EVIDENCE; do for b in $PROFILE_EVIDENCE; do [ "$a" = "$b" ] || [ "${!a}" != "${!b}" ] || die "$a and $b must be distinct evidence references"; done
     for old in evApproval evScope evRollback evReconciliation evBridgeReconciliation evTag; do [ "$(jq -r --arg k "$old" '.[$k] // ""' "$A0STATE")" != "${!a}" ] || die "$a reuses an A0 evidence reference ($old): a new approval/readback comment is required"; done
@@ -425,7 +436,7 @@ validate_profile_env_file() { # $1 env file, $2 accepted API revision. Values ar
 case "$CMD" in
  check-templates)
   echo "-- $PROFILE: bridge template vs the serving previous-stage revision $BASE_BRIDGE_REV (strict: no reviewed differences exist at this stage)"
-  ( template_matches_serving "$BRIDGE_SVC" "$BASE_BRIDGE_REV" reconcile-bridge ) || die "TEMPLATE CHECK: FAIL (read-only; nothing changed)"
+  ( profile_template_matches ) || die "TEMPLATE CHECK: FAIL (read-only; nothing changed)"
   J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service"; traffic_exact "$J" "$BASE_BRIDGE_REV" || die "the bridge traffic is not exactly the previous-stage revision at 100%"
   echo "TEMPLATE CHECK: PASS (read-only; nothing changed)";;
  bridge)
@@ -441,7 +452,7 @@ case "$CMD" in
   else
     SBB=$(state_get bridgeRevisionsBefore); NOWB=$(list_revisions "$BRIDGE_SVC") || die "the revision list command failed: no conclusion drawn"; need_baseline_in "$NOWB" "$BASE_BRIDGE_REV"
     if [ -n "$SBB" ]; then for r in $NOWB; do case " $SBB " in *" $r "*) ;; *) die "a previous attempt left an UNTAGGED/unrecognised bridge revision ($r): inspect it read-only, do not redeploy";; esac; done; fi
-    ( template_matches_serving "$BRIDGE_SVC" "$BASE_BRIDGE_REV" reconcile-bridge ) || die "the bridge template is not the serving previous-stage configuration"
+    ( profile_template_matches ) || die "the bridge template is not the serving previous-stage configuration"
     write_state bridgeRevisionsBefore "$NOWB"; write_state bridgeDeployStartedAt "$(date -u +%FT%TZ)"
     gcloud run deploy "$BRIDGE_SVC" --project="$P" --region="$R" --image="$BRIDGE_REF" --env-vars-file="$Y" --no-traffic --tag="$TAG" --quiet || die "the bridge deploy command failed. Do NOT redeploy by hand: re-run this step, which adopts an exact tagged match or stops with a reason. Verify serving is still $BASE_BRIDGE_REV"
     J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service after the deploy"; NEW=$(tag_revision "$J" "$TAG"); [ -n "$NEW" ] && [ "$NEW" != "$AMBIGUOUS_TAG" ] || die "tagged bridge revision not found or ambiguous"

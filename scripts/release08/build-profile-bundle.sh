@@ -15,7 +15,9 @@ set -euo pipefail
 if [ -z "${BG_A0_ISOLATED:-}" ]; then
   umask 077; mkdir -p "$HOME/.bg-private/logs"; LOG="$HOME/.bg-private/logs/profile-$(date -u +%Y%m%dT%H%M%SZ).log"; : > "$LOG"
   echo "log file: $LOG"
-  set +e; env -i HOME="$HOME" PATH="$PATH" TERM="${TERM:-dumb}" LANG=C.UTF-8 ${CLOUDSDK_CONFIG:+CLOUDSDK_CONFIG="$CLOUDSDK_CONFIG"} BG_A0_ISOLATED=1 BG_A0_LOG="$LOG" bash --noprofile --norc "$0" "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; exit "$rc"
+  # The ONE approved evidence reference that must cross the isolation boundary: the founder's #191 bridge-reconciliation approval (container-name only; see profile-deploy.sh). Validated here, passed explicitly, nothing else is inherited.
+  if [ -n "${EV_BRIDGE_RECONCILIATION:-}" ] && ! [[ "$EV_BRIDGE_RECONCILIATION" =~ ^https://github\.com/shirrie01/bizgenie-api/issues/191#issuecomment-[0-9]+$ ]]; then echo "STOP: EV_BRIDGE_RECONCILIATION is not a #191 issue-comment URL: nothing was run" >&2; exit 1; fi
+  set +e; env -i HOME="$HOME" PATH="$PATH" TERM="${TERM:-dumb}" LANG=C.UTF-8 ${CLOUDSDK_CONFIG:+CLOUDSDK_CONFIG="$CLOUDSDK_CONFIG"} ${EV_BRIDGE_RECONCILIATION:+EV_BRIDGE_RECONCILIATION="$EV_BRIDGE_RECONCILIATION"} BG_A0_ISOLATED=1 BG_A0_LOG="$LOG" bash --noprofile --norc "$0" "$@" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; exit "$rc"
 fi
 BG_A0_DIR=$(mktemp -d); chmod 700 "$BG_A0_DIR"; trap 'rm -rf "$BG_A0_DIR"' EXIT; export BG_A0_DIR
 HEAD

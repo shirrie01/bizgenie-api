@@ -152,3 +152,44 @@ test('prepare pins the accepted Fonzo scope: the entered tenant/project/brand mu
   for (const bad of [['tenant-y', 'proj-x', 'brand-x'], ['tenant-x', 'proj-y', 'brand-x'], ['tenant-x', 'proj-x', 'brand-y'], ['', '', '']]) { const r = probe(...bad); assert.notStrictEqual(r.status, 0); assert.match(r.stdout, /accepted Fonzo fingerprints/); assert.doesNotMatch(r.stdout, /PINNED/); }
   assert.match(m, /1e34d928/); assert.match(m, /b65f0d4f/); assert.match(m, /7129d2ba/);
 });
+
+// ======== A1/A2 isolated launcher (BG-RELEASE08-A1-PREFLIGHT-FIX-01): the REAL generated runner is executed, so its `env -i` launcher is part of the path ========
+const RUNNER = path.join(S, 'profile-founder-run.sh'); const NEWAPPR = ref(7258543345 % 100000);
+function launchWorld({ templateName = false, extraTemplateEnv = [], profile = 'A1' } = {}) {
+  const w = world(profile); const sf = path.join(w.d, 'svc-bizgenie-studio-bridge-staging.json'), prevRev = profile === 'A1' ? A0REV : A1REV, rf = path.join(w.d, `rev-${prevRev}.json`);
+  const S_ = JSON.parse(fs.readFileSync(sf, 'utf8')), R_ = JSON.parse(fs.readFileSync(rf, 'utf8'));
+  if (templateName) R_.spec.containers[0].name = 'bizgenie-studio-bridge-1'; for (const e of extraTemplateEnv) S_.spec.template.spec.containers[0].env.push(e);
+  fs.writeFileSync(sf, JSON.stringify(S_)); fs.writeFileSync(rf, JSON.stringify(R_));
+  const bin = path.join(w.home, 'bin'); for (const t of ['gcloud', 'curl']) { fs.renameSync(path.join(bin, t), path.join(w.home, t + '-real.sh')); fs.writeFileSync(path.join(bin, t), `#!/bin/bash\nexport STUB_DIR="$HOME/stub"\nenv | grep -oE '^(EV_[A-Z_]*|LEAKCHECK|SECRETX)=' >> "$HOME/stub/envseen.log"\nexec "$HOME/${t}-real.sh" "$@"\n`); fs.chmodSync(path.join(bin, t), 0o755); }
+  const runner = (copy) => { if (!copy) return RUNNER; const p = path.join(w.home, 'runner-test-copy.sh'); fs.writeFileSync(p, fs.readFileSync(RUNNER, 'utf8').split('5cfdc9a2c4ba86676a1d1f365f3edc493cf039ea7829265e80f4a5a679b1667f').join(BRIDGE_IMAGE_DIGEST.slice(7))); return p; };
+  const launch = (cmd, env = {}, input = '', copy = false) => spawnSync('bash', [runner(copy), profile, cmd], { input, encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, HOME: w.home, LEAKCHECK: '1', SECRETX: 'sentinel', EV_APPROVAL: ref(99), EV_RECONCILIATION: ref(98), ...env } });
+  const seen = () => (fs.existsSync(path.join(w.d, 'envseen.log')) ? fs.readFileSync(path.join(w.d, 'envseen.log'), 'utf8') : '');
+  return { ...w, launch, seen };
+}
+test('isolated launcher: preflight with the approved container-name discrepancy passes only when the approval reference crosses the isolation boundary; nothing else leaks', { skip: !tools }, () => {
+  const x = launchWorld({ templateName: true }); const ok = x.launch('preflight', { EV_BRIDGE_RECONCILIATION: NEWAPPR }); assert.strictEqual(ok.status, 0, out(ok)); assert.match(out(ok), /TEMPLATE CHECK: PASS/); assert.match(out(ok), new RegExp(`approved bridge reconciliation \\(evidence ${NEWAPPR.replace(/[/.#]/g, '\\$&')}\\)`)); assert.match(out(ok), /container-name\(\(unnamed\)<-bizgenie-studio-bridge-1\)/);
+  const seen = x.seen(); assert.match(seen, /EV_BRIDGE_RECONCILIATION=/); assert.doesNotMatch(seen, /EV_APPROVAL=|EV_RECONCILIATION=|LEAKCHECK=|SECRETX=/, 'env -i isolation preserved: nothing but the approved reference crosses');
+  const missing = x.launch('preflight'); assert.notStrictEqual(missing.status, 0); assert.match(out(missing), /export EV_BRIDGE_RECONCILIATION/);
+  assert.doesNotMatch(x.calls(), /run deploy|update-traffic/);
+});
+test('isolated launcher: malformed, foreign or reused reconciliation references are refused before or at the comparator; nothing is deployed', { skip: !tools }, () => {
+  const x = launchWorld({ templateName: true });
+  for (const bad of ['abc', 'http://github.com/shirrie01/bizgenie-api/issues/191#issuecomment-1', 'https://github.com/other/bizgenie-api/issues/191#issuecomment-1', 'https://github.com/shirrie01/bizgenie-api/issues/190#issuecomment-1', NEWAPPR + ' x', NEWAPPR + '\n', 'https://example.com/x']) { const r = x.launch('preflight', { EV_BRIDGE_RECONCILIATION: bad }); assert.notStrictEqual(r.status, 0, JSON.stringify(bad)); assert.match(out(r), /not a #191 issue-comment URL/, JSON.stringify(bad)); }
+  assert.doesNotMatch(x.calls(), /services describe/, 'a malformed reference stops the launcher before any cloud read');
+  const reuse = x.launch('preflight', { EV_BRIDGE_RECONCILIATION: ref(5) }); assert.notStrictEqual(reuse.status, 0); assert.match(out(reuse), /reuses the A0 evidence reference evBridgeReconciliation/);
+  assert.doesNotMatch(x.calls(), /run deploy|update-traffic/);
+});
+test('A1 comparator accepts ONLY the container-name discrepancy: historical A0 environment differences and any other drift are refused even with a valid approval', { skip: !tools }, () => {
+  for (const extra of [[{ name: 'BG_BRIDGE_ALLOW_FOUNDER_CAMPAIGN_ROOT', value: 'true' }], [{ name: 'BG_BRIDGE_ALLOW_DRAFT_WORKFLOW', value: 'true' }], [{ name: 'BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256', value: 'f'.repeat(64) }], [{ name: 'BG_BRIDGE_UNREVIEWED_FLAG', value: 'true' }]]) {
+    const x = launchWorld({ templateName: true, extraTemplateEnv: extra }); const r = x.launch('preflight', { EV_BRIDGE_RECONCILIATION: NEWAPPR }); assert.notStrictEqual(r.status, 0, extra[0].name); assert.match(out(r), /template differs/); assert.match(out(r), new RegExp(`ENV c0\\.${extra[0].name}`)); assert.doesNotMatch(out(r), /TEMPLATE CHECK: PASS/);
+  }
+  const noDiff = launchWorld(); const r2 = noDiff.launch('preflight'); assert.strictEqual(r2.status, 0, out(r2)); assert.match(out(r2), /TEMPLATE CHECK: PASS/);
+  const sidecar = launchWorld({ templateName: true }); const rf = path.join(sidecar.d, `rev-${A0REV}.json`); const R_ = JSON.parse(fs.readFileSync(rf, 'utf8')); R_.spec.containers[0].ports = [{ containerPort: 9090 }]; fs.writeFileSync(rf, JSON.stringify(R_)); const r3 = sidecar.launch('preflight', { EV_BRIDGE_RECONCILIATION: NEWAPPR }); assert.notStrictEqual(r3.status, 0);
+});
+test('isolated launcher: the approved reference survives into `run` (template check inside the same isolated process); missing reference refuses there too', { skip: !tools }, () => {
+  const x = launchWorld({ templateName: true }); const input = `${ref(101)}\n${ref(102)}\n${ref(103)}\n`;
+  const r = x.launch('run', { EV_BRIDGE_RECONCILIATION: NEWAPPR }, input, true); assert.match(out(r), /bridge image: approved/); assert.match(out(r), new RegExp(`approved bridge reconciliation \\(evidence ${NEWAPPR.replace(/[/.#]/g, '\\$&')}\\)`), 'reference reached the comparator inside run');
+  assert.doesNotMatch(x.seen(), /EV_APPROVAL=|EV_RECONCILIATION=|LEAKCHECK=|SECRETX=/);
+  const x2 = launchWorld({ templateName: true }); const m = x2.launch('run', {}, input, true); assert.notStrictEqual(m.status, 0); assert.match(out(m), /export EV_BRIDGE_RECONCILIATION/); assert.doesNotMatch(x2.calls(), /run deploy|update-traffic/);
+  const x3 = launchWorld({ templateName: true }); const d = x3.launch('run', { EV_BRIDGE_RECONCILIATION: ref(101) }, input, true); assert.notStrictEqual(d.status, 0); assert.match(out(d), /must be distinct from EV_PROFILE_APPROVAL/); assert.doesNotMatch(x3.calls(), /run deploy|update-traffic/);
+});
