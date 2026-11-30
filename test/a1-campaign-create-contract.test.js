@@ -94,62 +94,104 @@ test('the production mapping keeps every non-campaign write closed under the A1 
   });
 });
 
-// ---- the safe wrapper ----
+// ---- the safe wrapper (private body file, two marker names, live-verified elsewhere) ----
 const jwt = (o) => `${Buffer.from(JSON.stringify({ alg: 'ES256' })).toString('base64url')}.${Buffer.from(JSON.stringify(o)).toString('base64url')}.${'S'.repeat(43)}`;
-function wrapperWorld({ state } = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-a1w-')); fs.mkdirSync(path.join(home, '.bg-private'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.bg-private', 'a1-state.json'), JSON.stringify(state || { bodySha256: PIN, fonzoTenantH: h8(FONZO.tenant_id), fonzoProjectH: h8(FONZO.project_id), fonzoBrandH: h8(FONZO.brand_id) }));
-  const logs = []; const env = (over = {}) => ({ T: jwt({ sub: 's' }), A1_TENANT_ID: FONZO.tenant_id, A1_PROJECT_ID: FONZO.project_id, A1_BRAND_ID: FONZO.brand_id, A1_NAME: NAME, A1_GOAL: GOAL, A1_TZ: TZ, A1_APPROVAL_URL: ref(7300000001), ...over });
-  return { home, logs, env, marker: path.join(home, '.bg-private', 'a1-campaign-create-attempt.json'), log: (l) => logs.push(l) };
+const MAIN = wrapper.CANONICAL_BASES[0], TAGGED = wrapper.CANONICAL_BASES[1];
+function wrapperWorld({ state, body = BODY, bodyMode = 0o600, noBody = false } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-a1w-')); const priv = path.join(home, '.bg-private'); fs.mkdirSync(priv, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(priv, 'a1-state.json'), JSON.stringify(state || { bodySha256: PIN, fonzoTenantH: h8(FONZO.tenant_id), fonzoProjectH: h8(FONZO.project_id), fonzoBrandH: h8(FONZO.brand_id) }));
+  if (!noBody) fs.writeFileSync(path.join(priv, wrapper.BODY_FILE), typeof body === 'string' ? body : JSON.stringify(body), { mode: bodyMode }), fs.chmodSync(path.join(priv, wrapper.BODY_FILE), bodyMode);
+  const logs = []; const env = (over = {}) => ({ T: jwt({ sub: 's' }), A1_BASE_URL: MAIN, A1_APPROVAL_URL: ref(7300000001), ...over });
+  const marker = (k) => path.join(priv, wrapper.MARKERS[k]);
+  return { home, priv, logs, env, marker, log: (l) => logs.push(l), go: (mode, over = {}, extra = {}) => wrapper.run({ env: env(over), mode, log: (l) => logs.push(l), home, allowedBases: [MAIN, TAGGED], approvedBodySha256: PIN, ...extra }), out: () => logs.join('\n') };
 }
-// The wrapper authenticates with a real JWT-shaped token; the bridge test double accepts it as the founder.
-async function wrapperServer(fn, { campaignsBefore = [] } = {}) {
+const jsonRes = (status, obj) => ({ status, headers: {}, text: JSON.stringify(obj) });
+// scripted transport: GET list answers come from `lists` in order; POST answer from `post`
+const scripted = ({ lists = [[], []], post = jsonRes(201, { campaign: {} }) } = {}) => { const log = []; let g = 0; const fn = async (req) => { log.push(req.method); if (req.method === 'GET') { const l = lists[Math.min(g++, lists.length - 1)]; return typeof l === 'function' ? l() : jsonRes(200, { campaigns: l }); } return typeof post === 'function' ? post(req) : post; }; fn.log = log; return fn; };
+const MATCHING = { ...BODY, campaign_id: '33333333-3333-4333-8333-333333333333' };
+const markerBytes = (k) => JSON.stringify({ legacy: k, note: 'synthetic failed attempt' });
+
+test('wrapper CHECK: loads the private body (nothing re-entered), verifies the approved hash and the re-parsed bytes, reads the baseline, reports both markers by SHA-256 and sends nothing; both markers are preserved untouched', async () => {
+  const w = wrapperWorld(); fs.writeFileSync(w.marker('legacy'), markerBytes('l')); fs.writeFileSync(w.marker('current'), markerBytes('c')); const before = [w.marker('legacy'), w.marker('current')].map((f) => fs.readFileSync(f, 'utf8'));
+  const t = scripted({ lists: [[]] }); const r = await w.go('check', {}, { transport: t }); assert.strictEqual(r.ok, true); assert.deepStrictEqual(t.log, ['GET']);
+  const out = w.out(); assert.match(out, /MATCH: yes/); assert.match(out, /re-parse to the approved hash: yes/); assert.match(out, /a1-fonzo-campaign-attempt\.json: PRESENT \(sha256 first 8: [0-9a-f]{8}/); assert.match(out, /a1-campaign-create-attempt\.json: PRESENT/); assert.match(out, /CHECK ONLY.*Unresolved markers: a1-fonzo-campaign-attempt\.json, a1-campaign-create-attempt\.json/);
+  assert.deepStrictEqual([w.marker('legacy'), w.marker('current')].map((f) => fs.readFileSync(f, 'utf8')), before, 'markers preserved byte for byte');
+  for (const secret of [BODY.name, BODY.goal, FONZO.project_id, FONZO.tenant_id, w.env().T]) assert.ok(!out.includes(secret), 'nothing sensitive is printed');
+});
+test('wrapper CREATE refuses while EITHER marker exists (legacy, current or both), sends nothing, and leaves them untouched; with neither it sends exactly once', async () => {
+  for (const present of [['legacy'], ['current'], ['legacy', 'current']]) {
+    const w = wrapperWorld(); for (const k of present) fs.writeFileSync(w.marker(k), markerBytes(k)); const t = scripted({ lists: [[]] }); const r = await w.go('create', {}, { transport: t });
+    assert.strictEqual(r.ok, false, present.join()); assert.strictEqual(r.sent, false); assert.ok(!t.log.includes('POST'), 'no POST'); assert.match(w.out(), /unresolved attempt marker\(s\) present/); for (const k of present) assert.strictEqual(fs.readFileSync(w.marker(k), 'utf8'), markerBytes(k));
+    if (!present.includes('current')) assert.ok(!fs.existsSync(w.marker('current')), 'no new marker was created');
+  }
+  const w = wrapperWorld(); const t = scripted({ lists: [[], [MATCHING]], post: jsonRes(201, { campaign: MATCHING }) }); const r = await w.go('create', {}, { transport: t }); assert.strictEqual(r.ok, true); assert.deepStrictEqual(t.log, ['GET', 'POST', 'GET']);
+});
+test('wrapper refuses BEFORE any request and creates no marker for a bad private body file, wrong pin, wrong ids, bad token or unpinned origin', async () => {
+  const cases = { missing: { noBody: true }, groupReadable: { bodyMode: 0o644 }, worldReadable: { bodyMode: 0o666 }, notJson: { body: 'not json' }, array: { body: '[]' }, extraKey: { body: { ...BODY, extra: 1 } }, missingKey: { body: Object.fromEntries(Object.entries(BODY).filter(([k]) => k !== 'goal')) }, wrongKey: { body: { ...BODY, idempotency_key: 'rec:x:campaign' } }, nameChanged: { body: { ...BODY, name: 'Fonzo – UK Launch Campaign' } }, mangled: { body: { ...BODY, name: NAME.replace('—', 'u2014') } }, trailingSpace: { body: { ...BODY, goal: GOAL + ' ' } }, wrongProject: { body: { ...BODY, project_id: FAIRWAY_PROJECT } }, emptyField: { body: { ...BODY, goal: ' ' } }, nonString: { body: { ...BODY, goal: 5 } },
+    statePinDiffers: { state: { bodySha256: 'f'.repeat(64), fonzoTenantH: h8(FONZO.tenant_id), fonzoProjectH: h8(FONZO.project_id), fonzoBrandH: h8(FONZO.brand_id) } }, stateMissingH: { state: { bodySha256: PIN } } };
+  for (const [name, opts] of Object.entries(cases)) for (const mode of ['check', 'create']) { const w = wrapperWorld(opts); const t = scripted(); const r = await w.go(mode, {}, { transport: t }); assert.strictEqual(r.ok, false, `${name}/${mode}`); assert.deepStrictEqual(t.log, [], `${name}/${mode}: no request of any kind`); assert.ok(!fs.existsSync(w.marker('current')), `${name}/${mode}: no marker`); }
+  for (const [name, over] of Object.entries({ tokenQuote: { T: 'a"b.c.d' }, tokenBearer: { T: 'Bearer ' + jwt({}) }, tokenShort: { T: 'a.b' }, badBase: { A1_BASE_URL: 'https://evil.example' }, noApproval: { A1_APPROVAL_URL: '' }, foreignApproval: { A1_APPROVAL_URL: 'https://example.com/x' } })) { const w = wrapperWorld(); const t = scripted({ lists: [[]] }); const r = await w.go('create', over, { transport: t }); assert.strictEqual(r.ok, false, name); assert.ok(!t.log.includes('POST'), name); assert.ok(!fs.existsSync(w.marker('current')), name); }
+  const pinParam = wrapperWorld(); assert.strictEqual((await pinParam.go('check', {}, { transport: scripted(), approvedBodySha256: 'a'.repeat(64) })).ok, false, 'the approved pin constant must match the state and body');
+  assert.strictEqual(wrapper.APPROVED_BODY_SHA256, 'e6efb9c8ede23190651e72cd15d4053576126f0ae9d00e818239ac34bb9d14a6');
+});
+test('success requires EXACTLY ONE matching campaign AND EXACTLY ONE campaign in total in the readback; every other readback is reported as not verified', async () => {
+  const other = { ...MATCHING, campaign_id: '44444444-4444-4444-8444-444444444444', name: 'Another' };
+  for (const [name, readback, verified, state] of [['one matching, one total', [MATCHING], true, 'created_verified'], ['one matching plus one other', [MATCHING, other], false, 'created_unverified'], ['two matching', [MATCHING, { ...MATCHING, campaign_id: '5' }], false, 'created_unverified'], ['zero returned', [], false, 'created_unverified'], ['one total but not matching', [other], false, 'created_unverified']]) {
+    const w = wrapperWorld(); const r = await w.go('create', {}, { transport: scripted({ lists: [[], readback], post: jsonRes(201, { campaign: MATCHING }) }) }); assert.strictEqual(r.ok, verified, name); const m = JSON.parse(fs.readFileSync(w.marker('current'), 'utf8')); assert.strictEqual(m.state, state, name); assert.match(w.out(), new RegExp(`VERIFIED \\(exactly one matching AND exactly one in total\\): ${verified ? 'yes' : 'NO'}`), name);
+  }
+  const w = wrapperWorld(); const r = await w.go('create', {}, { transport: scripted({ lists: [[], () => jsonRes(503, {})], post: jsonRes(201, {}) }) }); assert.strictEqual(r.ok, false); assert.match(w.out(), /total campaigns = unavailable/);
+});
+test('sanitised error evidence is preserved for EVERY response status and shape: allow-listed code or class, size and fingerprint; never the text', async () => {
+  const responses = [[400, { error: { code: 'VALIDATION_ERROR', message: 'LEAK-1 secret' } }], [401, { error: { code: 'AUTHENTICATION_REQUIRED', message: 'LEAK-2' } }], [403, { error: { code: 'STAGING_WRITES_DISABLED', message: 'LEAK-3' } }], [403, { error: { code: 'ORIGIN_FORBIDDEN', message: 'LEAK-4' } }], [404, { error: { code: 'RESOURCE_NOT_AVAILABLE', message: 'LEAK-5' } }], [415, { error: { code: 'JSON_REQUIRED' } }], [429, { error: { code: 'BRIDGE_RATE_LIMITED' } }], [500, { error: { code: 'SOMETHING_UNLISTED', message: 'LEAK-6' } }], [502, { error: { code: 'PRIVATE_API_UNAVAILABLE' } }], [503, {}], [504, { error: { code: 'STUDIO_BRIDGE_TIMEOUT' } }]];
+  for (const [status, obj] of responses) { const w = wrapperWorld(); const r = await w.go('create', {}, { transport: scripted({ lists: [[], []], post: jsonRes(status, obj) }) }); assert.strictEqual(r.ok, false, String(status)); const m = JSON.parse(fs.readFileSync(w.marker('current'), 'utf8')); const post = m.steps.find((x) => x.step === 'post'); assert.strictEqual(post.http_status, status); const want = obj.error && obj.error.code ? (['SOMETHING_UNLISTED'].includes(obj.error.code) ? '(other)' : obj.error.code) : null; assert.strictEqual(post.error_code, want, String(status)); assert.ok(Number.isInteger(post.bytes) && /^[0-9a-f]{8}$/.test(post.body_h8)); assert.deepStrictEqual(m.steps.map((x) => x.step), ['baseline_list', 'post', 'readback_list']); assert.ok(!(w.out() + JSON.stringify(m)).includes('LEAK-'), 'no response text is kept'); assert.strictEqual(m.state, 'refused_or_failed'); assert.strictEqual(m.error_code, want); }
+  for (const text of ['<html>Forbidden LEAK-7</html>', '', 'plain text LEAK-8']) { const w = wrapperWorld(); await w.go('create', {}, { transport: scripted({ lists: [[], []], post: { status: 403, headers: {}, text } }) }); const m = JSON.parse(fs.readFileSync(w.marker('current'), 'utf8')); assert.strictEqual(m.steps.find((x) => x.step === 'post').error_code, text ? '(non-JSON)' : null); assert.ok(!JSON.stringify(m).includes('LEAK-')); }
+  const w = wrapperWorld(); const r = await w.go('create', {}, { transport: scripted({ lists: [[], []], post: () => { throw new Error('TIMEOUT'); } }) }); assert.strictEqual(r.outcome, 'unknown'); const m = JSON.parse(fs.readFileSync(w.marker('current'), 'utf8')); assert.strictEqual(m.state, 'unknown_transport_error'); assert.strictEqual(m.steps.find((x) => x.step === 'post').error_code, 'TIMEOUT');
+});
+test('marker is written BEFORE the single POST and a second run is refused by it (never a second request)', async () => {
+  const w = wrapperWorld(); let stateAtSend = null; const t = scripted({ lists: [[], [MATCHING]], post: () => { stateAtSend = JSON.parse(fs.readFileSync(w.marker('current'), 'utf8')).state; return jsonRes(201, { campaign: MATCHING }); } });
+  const r = await w.go('create', {}, { transport: t }); assert.strictEqual(r.ok, true); assert.strictEqual(stateAtSend, 'in_flight'); assert.strictEqual(fs.statSync(w.marker('current')).mode & 0o777, 0o600);
+  const m = JSON.parse(fs.readFileSync(w.marker('current'), 'utf8')); assert.strictEqual(m.state, 'created_verified'); assert.strictEqual(m.approval, ref(7300000001)); assert.strictEqual(m.body_h8, PIN.slice(0, 8));
+  const t2 = scripted({ lists: [[MATCHING]] }); const again = await w.go('create', {}, { transport: t2 }); assert.strictEqual(again.sent, false); assert.ok(!t2.log.includes('POST'));
+});
+test('approval-bound archival of the original failed-attempt marker preserves its content byte for byte with SHA-256 evidence, removes the original only after a verified copy, and is refused without approval, confirmation or a marker', async () => {
+  const w = wrapperWorld(); const content = '{"original":"first attempt","http":403,"note":"raw bytes \\u2014 kept"}'; fs.writeFileSync(w.marker('legacy'), content, { mode: 0o600 }); const sha = createHash('sha256').update(content).digest('hex');
+  const arch = (over = {}) => w.go('archive', { A1_ARCHIVE_APPROVAL_URL: ref(7300000009), A1_ARCHIVE_CONFIRM_SHA8: sha.slice(0, 8), ...over });
+  for (const [name, over] of Object.entries({ noApproval: { A1_ARCHIVE_APPROVAL_URL: '' }, badApproval: { A1_ARCHIVE_APPROVAL_URL: 'https://example.com/x' }, noConfirm: { A1_ARCHIVE_CONFIRM_SHA8: '' }, wrongConfirm: { A1_ARCHIVE_CONFIRM_SHA8: 'deadbeef' }, currentAbsent: { A1_ARCHIVE_MARKER: 'current' } })) { const r = await arch(over); assert.strictEqual(r.ok, false, name); assert.strictEqual(fs.readFileSync(w.marker('legacy'), 'utf8'), content, name + ': original untouched'); assert.ok(!fs.existsSync(path.join(w.priv, 'archive')) || fs.readdirSync(path.join(w.priv, 'archive')).length === 0, name + ': nothing archived'); }
+  const r = await arch(); assert.strictEqual(r.ok, true); assert.strictEqual(r.sha256, sha); assert.ok(!fs.existsSync(w.marker('legacy')), 'original removed after the verified copy');
+  const files = fs.readdirSync(path.join(w.priv, 'archive')); const copy = files.find((f) => !f.endsWith('.evidence.json')), evFile = files.find((f) => f.endsWith('.evidence.json')); assert.ok(copy && evFile); assert.match(copy, /^a1-fonzo-campaign-attempt\.[0-9a-f]{8}\.\d{8}T\d{6}Z\.json$/);
+  assert.strictEqual(fs.readFileSync(path.join(w.priv, 'archive', copy), 'utf8'), content, 'content preserved byte for byte'); const ev = JSON.parse(fs.readFileSync(path.join(w.priv, 'archive', evFile), 'utf8')); assert.strictEqual(ev.sha256, sha); assert.strictEqual(ev.bytes, Buffer.byteLength(content)); assert.strictEqual(ev.approval, ref(7300000009)); assert.strictEqual(fs.statSync(path.join(w.priv, 'archive', copy)).mode & 0o777, 0o600);
+  assert.match(w.out(), new RegExp(`ARCHIVED a1-fonzo-campaign-attempt\\.json.*sha256 ${sha}`)); assert.ok(!w.out().includes('first attempt'), 'content is not printed');
+  assert.strictEqual((await arch()).ok, false, 'a second archive finds nothing to archive');
+  // archival is the ONLY way past the legacy marker: afterwards create is allowed (current marker absent), and the legacy marker never comes back
+  const t = scripted({ lists: [[], [MATCHING]], post: jsonRes(201, { campaign: MATCHING }) }); assert.strictEqual((await w.go('create', {}, { transport: t })).ok, true);
+});
+test('real production-mapped bridge + wrapper end to end: the private body file reaches the API unchanged and the readback verifies exactly one campaign', { skip: !tools }, async () => {
   const calls = []; const real = productionBridge(profile.deployEnv, calls);
-  const svc = require('../src/studio-bridge/service'); void svc;
-  // bridge doubles recognise literal tokens; map the JWT-shaped token to the founder for the wrapper
   const app = (req, res) => { if (/^Bearer eyJ/.test(req.headers.authorization || '')) req.headers.authorization = 'Bearer founder'; return real(req, res); };
-  const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
-  try { return await fn(`http://127.0.0.1:${server.address().port}`, calls); } finally { await new Promise((r) => server.close(r)); }
-}
-test('wrapper CHECK mode: body must hash to the pin, bytes re-parse to the pin, baseline read must be empty; nothing is POSTed', async () => {
-  await wrapperServer(async (base, calls) => {
-    const w = wrapperWorld(); const r = await wrapper.run({ env: w.env({ A1_BASE_URL: base }), mode: 'check', log: w.log, allowedBases: [base], home: w.home }); assert.strictEqual(r.ok, true); assert.strictEqual(r.sent, false);
-    assert.ok(w.logs.some((l) => /MATCH: yes/.test(l) && /re-parse to the pin: yes/.test(l))); assert.ok(w.logs.some((l) => /campaigns in the Fonzo scope = 0/.test(l))); assert.strictEqual(calls.filter((c) => c.method === 'POST').length, 0); assert.ok(!fs.existsSync(w.marker));
-    const out = w.logs.join('\n'); for (const secret of [NAME, GOAL, FONZO.project_id, 'jwt', w.env().T]) assert.ok(!out.includes(secret), 'nothing sensitive is printed');
-  });
+  const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); }); const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const w = wrapperWorld(); let created = null;
+    const transport = async (req) => { const r = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body }); const text = await r.text(); if (req.method === 'POST' && r.status === 201) created = JSON.parse(text).campaign; if (req.method === 'GET' && created) return { status: 200, headers: {}, text: JSON.stringify({ campaigns: [created] }) }; return { status: r.status, headers: {}, text }; };
+    const r = await w.go('create', { A1_BASE_URL: base }, { transport, allowedBases: [base] }); assert.strictEqual(r.ok, true, w.out()); const posts = calls.filter((c) => c.method === 'POST'); assert.strictEqual(posts.length, 1); assert.deepStrictEqual(JSON.parse(posts[0].body), BODY); assert.strictEqual(apiBodyHash(JSON.parse(posts[0].body)), PIN);
+    assert.strictEqual(JSON.parse(fs.readFileSync(w.marker('current'), 'utf8')).state, 'created_verified');
+  } finally { await new Promise((r) => server.close(r)); }
 });
-test('wrapper refuses BEFORE sending: wrong text, wrong ids, malformed token, unpinned origin, missing/foreign approval, missing state; the bridge sees no POST', async () => {
-  await wrapperServer(async (base, calls) => {
-    const base_ = (over, o = {}) => { const w = wrapperWorld(o); return wrapper.run({ env: w.env({ A1_BASE_URL: base, ...over }), mode: 'create', log: w.log, allowedBases: [base], home: w.home }).then((r) => ({ r, w })); };
-    for (const [name, over] of Object.entries({ mangled: { A1_NAME: NAME.replace('—', 'u2014') }, enDash: { A1_NAME: 'Fonzo – UK Launch Campaign' }, space: { A1_GOAL: GOAL + ' ' }, tz: { A1_TZ: 'UTC' }, idWrong: { A1_PROJECT_ID: 'project_fairway_synth' }, tokenQuote: { T: 'a"b.c.d' }, tokenBearer: { T: 'Bearer ' + jwt({}) }, tokenShort: { T: 'a.b' }, noApproval: { A1_APPROVAL_URL: '' }, foreignApproval: { A1_APPROVAL_URL: 'https://example.com/x' }, badBase: { A1_BASE_URL: 'https://evil.example' } })) { const { r, w } = await base_(over); assert.strictEqual(r.ok, false, name); assert.strictEqual(r.sent, false, name); assert.ok(!fs.existsSync(w.marker), name + ': no marker without a send'); }
-    const { r } = await base_({}, { state: { bodySha256: 'f'.repeat(64), fonzoTenantH: h8(FONZO.tenant_id), fonzoProjectH: h8(FONZO.project_id), fonzoBrandH: h8(FONZO.brand_id) } }); assert.strictEqual(r.ok, false);
-    assert.strictEqual(calls.filter((c) => c.method === 'POST').length, 0);
+// Item 9: the ORIGINAL Python curl-configuration generator was only ever in memory and was not retained, so it is NOT in this repository and nothing here pretends to be it.
+// This harness runs a generator exactly as supplied (A1_ORIGINAL_GENERATOR=<file.py>; it receives the approved body JSON on stdin and the target URL as argv[1] and prints the curl configuration)
+// through real curl against the production-mapped bridge. It is skipped, visibly, until that text exists.
+test('ORIGINAL generator harness: a generator supplied as-is is run through real curl against the production-mapped A1 bridge (skipped until the original text is supplied)', { skip: !tools || !process.env.A1_ORIGINAL_GENERATOR }, async () => {
+  const src = fs.readFileSync(process.env.A1_ORIGINAL_GENERATOR, 'utf8');
+  await withServer(async (base, calls) => {
+    const gen = spawnSync('python3', ['-I', '-c', src, base + '/customer/campaigns'], { input: JSON.stringify(BODY), encoding: 'utf8' }); assert.strictEqual(gen.status, 0, gen.stderr);
+    const cfg = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bg-a1o-')), 'c.cfg'); fs.writeFileSync(cfg, gen.stdout, { mode: 0o600 });
+    const res = await new Promise((resolve) => execFile('curl', ['-q', '-sS', '-K', cfg, '-w', '\n%{http_code}'], { encoding: 'utf8' }, (e, out) => resolve(out)));
+    const status = Number(res.slice(res.lastIndexOf('\n') + 1)); const posts = calls.filter((c) => c.method === 'POST');
+    console.log(`original generator outcome: HTTP ${status}, bodyHashMatchesPin=${posts.length ? apiBodyHash(JSON.parse(posts[0].body)) === PIN : 'no upstream call'}`); assert.ok([201, 403].includes(status));
   });
-});
-test('wrapper CREATE: one POST of the exact approved body, marker written BEFORE the send and finalised, sanitised outcome only, and a second run is refused by the marker (no duplicate)', async () => {
-  await wrapperServer(async (base, calls) => {
-    const w = wrapperWorld(); let seenMarkerAtSend = null; const transport = async (req) => { if (req.method === 'POST') seenMarkerAtSend = JSON.parse(fs.readFileSync(w.marker, 'utf8')).state; const url = new URL(req.url); const r = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body }); return { status: r.status, headers: {}, text: await r.text() }; void url; };
-    const r = await wrapper.run({ env: w.env({ A1_BASE_URL: base }), mode: 'create', log: w.log, transport, allowedBases: [base], home: w.home });
-    assert.strictEqual(r.sent, true); assert.strictEqual(r.status, 201); assert.strictEqual(seenMarkerAtSend, 'in_flight', 'the marker exists before the request leaves');
-    const posts = calls.filter((c) => c.method === 'POST'); assert.strictEqual(posts.length, 1); assert.deepStrictEqual(JSON.parse(posts[0].body), BODY); assert.strictEqual(apiBodyHash(JSON.parse(posts[0].body)), PIN);
-    const marker = JSON.parse(fs.readFileSync(w.marker, 'utf8')); assert.strictEqual(marker.state, 'created'); assert.strictEqual(marker.http_status, 201); assert.strictEqual(marker.approval, ref(7300000001)); assert.strictEqual(marker.body_h8, PIN.slice(0, 8)); assert.strictEqual(fs.statSync(w.marker).mode & 0o777, 0o600);
-    assert.ok(w.logs.some((l) => /POST \/customer\/campaigns -> HTTP 201/.test(l))); const out = w.logs.join('\n'); for (const secret of [NAME, GOAL, FONZO.tenant_id, FONZO.project_id, w.env().T]) assert.ok(!out.includes(secret), 'sanitised output');
-    const again = await wrapper.run({ env: w.env({ A1_BASE_URL: base }), mode: 'create', log: w.log, transport, allowedBases: [base], home: w.home }); assert.strictEqual(again.sent, false); assert.match(w.logs.join('\n'), /an attempt marker already exists \(state: created/); assert.strictEqual(calls.filter((c) => c.method === 'POST').length, 1);
-  });
-});
-test('wrapper handles refusal and uncertainty without retrying: a 403 is recorded with its sanitised code; a transport failure is UNKNOWN and followed by a readback; an existing campaign blocks the send', async () => {
-  const w = wrapperWorld(); let posts = 0; const calls = [];
-  const refusing = async (req) => { if (req.method === 'POST') { posts++; return { status: 403, headers: {}, text: JSON.stringify({ error: { code: 'STAGING_WRITES_DISABLED', message: 'secret-looking text' } }) }; } return { status: 200, headers: {}, text: JSON.stringify({ campaigns: [] }) }; };
-  const r = await wrapper.run({ env: w.env({ A1_BASE_URL: 'https://a1-dfd49116---bizgenie-studio-bridge-staging-g3z4wwvftq-ew.a.run.app' }), mode: 'create', log: w.log, transport: refusing, home: w.home }); assert.strictEqual(r.ok, false); assert.strictEqual(posts, 1);
-  const m = JSON.parse(fs.readFileSync(w.marker, 'utf8')); assert.strictEqual(m.state, 'refused_or_failed'); assert.strictEqual(m.http_status, 403); assert.strictEqual(m.error_code, 'STAGING_WRITES_DISABLED'); assert.ok(!w.logs.join('\n').includes('secret-looking text'));
-  const w2 = wrapperWorld(); const flaky = async (req) => { if (req.method === 'POST') { posts++; throw new Error('TIMEOUT'); } return { status: 200, headers: {}, text: JSON.stringify({ campaigns: [] }) }; };
-  const r2 = await wrapper.run({ env: w2.env({ A1_BASE_URL: 'https://bizgenie-studio-bridge-staging-g3z4wwvftq-ew.a.run.app' }), mode: 'create', log: w2.log, transport: flaky, home: w2.home }); assert.strictEqual(r2.outcome, 'unknown'); assert.strictEqual(JSON.parse(fs.readFileSync(w2.marker, 'utf8')).state, 'unknown_transport_error'); assert.ok(w2.logs.some((l) => /outcome is UNKNOWN. Do not retry/.test(l))); assert.strictEqual(posts, 2, 'exactly one POST per run, never retried');
-  const w3 = wrapperWorld(); let p3 = 0; const existing = async (req) => { if (req.method === 'POST') p3++; return { status: 200, headers: {}, text: JSON.stringify({ campaigns: [{ campaign_id: 'x' }] }) }; };
-  const r3 = await wrapper.run({ env: w3.env({ A1_BASE_URL: 'https://bizgenie-studio-bridge-staging-g3z4wwvftq-ew.a.run.app' }), mode: 'create', log: w3.log, transport: existing, home: w3.home }); assert.strictEqual(r3.sent, false); assert.strictEqual(p3, 0); assert.match(w3.logs.join('\n'), /a campaign already exists in this scope/); void calls;
 });
 test('the generated A1 runner exposes campaign-check / campaign-create, embeds the wrapper byte for byte, and keeps the isolation launcher', () => {
   const runner = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'release08', 'profile-founder-run.sh'), 'utf8'); const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'release08', 'a1-campaign-create.js'), 'utf8');
-  assert.ok(runner.includes(src), 'wrapper embedded unchanged'); assert.match(runner, /campaign-check\|campaign-create\)/); assert.match(runner, /\[ "\$PROFILE" = A1 \] \|\| die "the pinned founder campaign request exists only at A1"/); assert.match(runner, /env -i HOME=/);
+  assert.ok(runner.includes(src), 'wrapper embedded unchanged'); assert.match(runner, /campaign-check\|campaign-create\|campaign-archive-marker\)/); assert.match(runner, /\"\$\{DEPLOY\[@\]\}\" verify-live/); const block = runner.slice(runner.indexOf(' campaign-check|campaign-create|campaign-archive-marker)'), runner.indexOf('\n shift)') > 0 ? runner.indexOf('\n shift)') : undefined); assert.ok(block.length > 200 && !/askv \"Campaign|ask \"Fonzo/.test(block), 'no private text or ids are re-entered in the campaign subcommands'); assert.match(runner, /a1-campaign-body\.private\.json/); assert.match(runner, /\[ "\$PROFILE" = A1 \] \|\| die "the pinned founder campaign request exists only at A1"/); assert.match(runner, /env -i HOME=/);
   assert.strictEqual(spawnSync('bash', ['-n', path.join(__dirname, '..', 'scripts', 'release08', 'profile-founder-run.sh')]).status, 0);
 });
 test('the offline curl-configuration checker reproduces real curl: unescape rules agree with curl on a fuzz of escape sequences, and it classifies correct, mangled and invalid retained configs', { skip: !tools }, async () => {

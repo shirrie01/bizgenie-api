@@ -4,7 +4,7 @@
 set -euo pipefail
 export BRIDGE_REF='europe-west1-docker.pkg.dev/bizgenie-backend/cloud-run-source-deploy/bizgenie-studio-bridge@sha256:5cfdc9a2c4ba86676a1d1f365f3edc493cf039ea7829265e80f4a5a679b1667f'
 API_SHA=dfd49116a0fe6bde11dbc25ca4599a03b8046999; P=bizgenie-backend; R=europe-west1; BRIDGE_SVC=bizgenie-studio-bridge-staging
-PROFILE=${1:-}; CMD=${2:-run}; case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|campaign-check|campaign-create|shift|rollback" >&2; exit 1;; esac
+PROFILE=${1:-}; CMD=${2:-run}; case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|campaign-check|campaign-create|campaign-archive-marker|shift|rollback" >&2; exit 1;; esac
 PRIV="$HOME/.bg-private"; say() { printf '\n######## %s\n' "$*"; }; die() { echo "STOP: $*" >&2; exit 1; }
 for t in gcloud jq curl node sha256sum; do command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"; done
 [ -n "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -1)" ] || die "no active gcloud account"
@@ -58,17 +58,23 @@ case "$CMD" in
   "${DEPLOY[@]}" check-templates; "${DEPLOY[@]}" bridge
   bash "$BG_A0_DIR/profile-smoke.sh" "$PROFILE"
   say "CHECKPOINT — traffic has NOT shifted"; echo "Review the PASS lines, then:   bash profile-founder-run.sh $PROFILE shift"; echo "Log: $BG_A0_LOG";;
- campaign-check|campaign-create)
+ campaign-check|campaign-create|campaign-archive-marker)
   [ "$PROFILE" = A1 ] || die "the pinned founder campaign request exists only at A1"
   [ -s "$PRIV/a1-state.json" ] || die "the A1 state is missing: run the A1 prepare step first"
+  case "$CMD" in
+   campaign-archive-marker)
+    say "A1 deliberate archival of the failed-attempt marker (needs a founder approval comment; content and SHA-256 are preserved; nothing is sent anywhere)"
+    export A1_ARCHIVE_APPROVAL_URL=$(askv "Founder approval comment URL in #191 that authorises archiving the marker") A1_ARCHIVE_CONFIRM_SHA8=$(askv "First 8 hex characters of the marker SHA-256 (shown by campaign-check)")
+    export A1_ARCHIVE_MARKER=$(askv "Marker to archive: legacy (a1-fonzo-campaign-attempt.json) or current (a1-campaign-create-attempt.json)")
+    rc=0; node "$BG_A0_DIR/a1-campaign-create.js" archive || rc=$?; echo "Log: $BG_A0_LOG"; exit "$rc";;
+  esac
   MODE=${CMD#campaign-}
-  say "A1 pinned founder campaign ($MODE): one request at most, never retried; the body is hashed against the A1 pin BEFORE anything is sent; only sanitised outcomes are printed"
-  case "$(askv "Bridge origin: type main (live service URL) or tag (the a1-dfd49116 tagged URL)")" in main) export A1_BASE_URL=https://bizgenie-studio-bridge-staging-g3z4wwvftq-ew.a.run.app;; tag) export A1_BASE_URL=https://a1-dfd49116---bizgenie-studio-bridge-staging-g3z4wwvftq-ew.a.run.app;; *) die "type main or tag";; esac
-  export A1_TENANT_ID=$(ask "Fonzo tenant id") A1_PROJECT_ID=$(ask "Fonzo project id") A1_BRAND_ID=$(ask "Fonzo brand id")
-  export A1_NAME=$(askv "Campaign name (exactly the approved text)") A1_GOAL=$(askv "Campaign goal (exactly the approved text)") A1_TZ=$(askv "Display timezone")
+  say "A1 pinned founder campaign ($MODE): 1) independent read-only live verification, 2) body loaded from the private file (nothing re-entered), 3) at most ONE request, never retried; only sanitised outcomes are printed"
+  "${DEPLOY[@]}" verify-live
+  export A1_BASE_URL=https://bizgenie-studio-bridge-staging-g3z4wwvftq-ew.a.run.app
   if [ "$MODE" = create ]; then export A1_APPROVAL_URL=$(askv "Founder approval comment URL in #191 for THIS attempt"); fi
   rc=0; T=$(ask "Founder session token") node "$BG_A0_DIR/a1-campaign-create.js" "$MODE" || rc=$?
-  unset A1_TENANT_ID A1_PROJECT_ID A1_BRAND_ID A1_NAME A1_GOAL A1_TZ A1_APPROVAL_URL A1_BASE_URL
+  unset A1_APPROVAL_URL A1_BASE_URL
   echo "Log: $BG_A0_LOG"; exit "$rc";;
  smoke)
   say "$PROFILE smoke only, against the EXISTING tagged no-traffic revision (no template check, no deployment): the smoke re-verifies destination, digest, traffic, Fonzo scope and writes fresh evidence only if every check passes"
@@ -83,5 +89,5 @@ case "$CMD" in
   else say "A2 DONE — founder checkpoint"; echo "Now create content items, edit copy, review, approve and schedule in Studio for the pinned campaign. No intake, social or generation is enabled."; fi
   echo "If anything looks wrong:   bash profile-founder-run.sh $PROFILE rollback";;
  rollback) "${DEPLOY[@]}" rollback-bridge;;
- *) die "usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|campaign-check|campaign-create|shift|rollback";;
+ *) die "usage: profile-founder-run.sh A1|A2 preflight|prepare|run|smoke|campaign-check|campaign-create|campaign-archive-marker|shift|rollback";;
 esac

@@ -207,3 +207,40 @@ test('smoke-only continuation (A1 smoke) against the EXISTING deployed revision 
   assert.strictEqual(x.calls().split('\n').filter((l) => /run deploy/.test(l)).length, before, 'the smoke deployed nothing'); assert.doesNotMatch(x.calls(), /update-traffic/); assert.doesNotMatch(out(r), /TEMPLATE CHECK/);
   fs.rmSync(path.join(x.priv, 'a1-state.json')); const none = x.launch('smoke', {}, SYN_JWT + '\n'); assert.notStrictEqual(none.status, 0); assert.match(out(none), /nothing to smoke/);
 });
+
+// ---- A1 verify-live: independent read-only verification of the LIVE deployment before the pinned campaign request ----
+function liveWorld(mut = {}) {
+  const w = world('A1'); const pin = JSON.parse(fs.readFileSync(path.join(w.priv, 'a1-manifest.json'), 'utf8')).environment.BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256;
+  const liveEnv = envList(JSON.parse(fs.readFileSync(path.join(w.d, `rev-${NEWB}.json`), 'utf8')).spec.containers[0].env.reduce((o, e) => ({ ...o, [e.name]: e.value }), {}));
+  const j = JSON.parse(fs.readFileSync(w.svcFile, 'utf8')); j.status.traffic = [{ revisionName: NEWB, percent: 100, tag: 'a1-dfd49116', url: `https://a1-dfd49116---${HOST}` }]; j.status.latestReadyRevisionName = NEWB; if (mut.traffic) j.status.traffic = mut.traffic; fs.writeFileSync(w.svcFile, JSON.stringify(j));
+  const rj = JSON.parse(fs.readFileSync(path.join(w.d, `rev-${NEWB}.json`), 'utf8')); if (mut.env) rj.spec.containers[0].env = mut.env(rj.spec.containers[0].env); if (mut.digest) rj.status.imageDigest = `${REPO}/x@${mut.digest}`; if (mut.ready === false) rj.status.conditions = [{ type: 'Ready', status: 'False' }]; fs.writeFileSync(path.join(w.d, `rev-${NEWB}.json`), JSON.stringify(rj));
+  const st = JSON.parse(fs.readFileSync(path.join(w.priv, 'a1-state.json'), 'utf8')); Object.assign(st, { bridgeRevision: NEWB, bridgeDigest: BRIDGE_IMAGE_DIGEST, bridgeParentDigest: BRIDGE_IMAGE_DIGEST, bodySha256: pin }, mut.state || {}); fs.writeFileSync(path.join(w.priv, 'a1-state.json'), JSON.stringify(st));
+  if (mut.apiTagMoved) { const a = JSON.parse(fs.readFileSync(path.join(w.d, 'svc-bizgenie-api-staging.json'), 'utf8')); a.status.traffic = a.status.traffic.map((t) => (t.tag ? { ...t, revisionName: BA } : t)); fs.writeFileSync(path.join(w.d, 'svc-bizgenie-api-staging.json'), JSON.stringify(a)); }
+  const verify = (env = {}) => w.deploy('verify-live', { A1_EXPECT_REVISION: NEWB, A1_EXPECT_API_REVISION: NEWA, A1_EXPECT_BODY_SHA256: pin, ...env });
+  return { ...w, verify, pin };
+}
+test('verify-live passes only for the exact live A1 revision at 100%, runtime digest, pinned API revision and body pin; it is strictly read-only', { skip: !tools || !have('curl') }, () => {
+  const w = liveWorld(); const r = w.verify(); assert.strictEqual(r.status, 0, out(r)); assert.match(out(r), /LIVE VERIFIED \(read-only\)/); assert.doesNotMatch(w.calls(), /update-traffic|run deploy|services update|add-iam|set-iam|sql|psql/);
+  const bad = world('A1').deploy('verify-live'); assert.notStrictEqual(bad.status, 0, 'the built-in expected revision is the approved 00008-nuj, not a test revision');
+  assert.match(fs.readFileSync(path.join(S, 'profile-deploy.sh'), 'utf8'), /A1_EXPECT_REVISION:-bizgenie-studio-bridge-staging-00008-nuj\}.*A1_EXPECT_API_REVISION:-bizgenie-api-staging-00035-juq\}.*A1_EXPECT_BODY_SHA256:-e6efb9c8ede23190651e72cd15d4053576126f0ae9d00e818239ac34bb9d14a6\}/);
+});
+test('verify-live refuses every drift: wrong revision, runtime digest, split or missing traffic, not Ready, broad flag open, founder flag closed, wrong API pin, wrong body pin, moved API tag', { skip: !tools || !have('curl') }, () => {
+  const setv = (name, value) => (env) => env.map((e) => (e.name === name ? { ...e, value } : e));
+  const cases = {
+    stateRevision: [{ state: { bridgeRevision: 'bizgenie-studio-bridge-staging-00009-xyz' } }, /does not record the approved A1 bridge revision/],
+    stateDigest: [{ state: { bridgeDigest: 'sha256:' + 'e'.repeat(64) } }, /digests .* differ/],
+    runtimeDigest: [{ digest: 'sha256:' + 'd'.repeat(64) }, /runtime digest .* differs|differ/],
+    split: [{ traffic: [{ revisionName: NEWB, percent: 90 }, { revisionName: A0REV, percent: 10 }] }, /not serving exactly/],
+    other: [{ traffic: [{ revisionName: A0REV, percent: 100 }] }, /not serving exactly/],
+    notReady: [{ ready: false }, /not Ready/],
+    broadOpen: [{ env: setv('BG_BRIDGE_ALLOW_WRITES', 'true') }, /permission|false/i],
+    socialOpen: [{ env: setv('BG_BRIDGE_ALLOW_SOCIAL_WRITES', 'true') }, /permission|false/i],
+    founderClosed: [{ env: setv('BG_BRIDGE_ALLOW_FOUNDER_CAMPAIGN_ROOT', 'false') }, /three A1 founder|true/i],
+    apiPin: [{ env: setv('BG_BRIDGE_REVISION', 'bizgenie-api-staging-00099-zzz') }, /not pinned to the approved API revision/],
+    bodyPinLive: [{ env: setv('BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256', 'f'.repeat(64)) }, /campaign pin is not the approved/],
+    bodyPinState: [{ state: { bodySha256: 'f'.repeat(64) } }, /recorded campaign body pin/],
+    apiTag: [{ apiTagMoved: true }, /API tag|no longer points/],
+  };
+  for (const [name, [mut, re]] of Object.entries(cases)) { const w = liveWorld(mut); const r = w.verify(); assert.notStrictEqual(r.status, 0, name); assert.match(out(r), re, name); assert.doesNotMatch(w.calls(), /update-traffic|run deploy|services update/, name); }
+  const wr = liveWorld(); assert.notStrictEqual(wr.verify({ A1_EXPECT_API_REVISION: 'bizgenie-api-staging-00036-aaa' }).status, 0, 'recorded API revision must be the approved one');
+});
