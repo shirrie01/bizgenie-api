@@ -51,4 +51,8 @@ test('source gate and brand-text policy: non-MP4 bytes never reach ffmpeg; a ref
   const busy = local({ maxConcurrent: 1 }); const first = busy.compose({ source: m.source, storyboard: board(), profile: profile() }); await assert.rejects(busy.compose({ source: m.source, storyboard: board(), profile: profile() }), (e) => e.code === 'COMPOSITOR_BUSY'); await first;
   await assert.rejects(local().compose({ source: m.source, storyboard: { shots: [{ start: 100, end: 104 }] }, profile: profile() }), (e) => ['COMPOSITION_FAILED', 'COMPOSITION_OUTPUT_INVALID'].includes(e.code));
 });
+const sandboxUsable = have && fs.existsSync('/usr/bin/bwrap') && spawnSync('/usr/bin/bwrap', ['--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--', '/usr/bin/true'], { stdio: 'ignore' }).status === 0;
+test('bubblewrap mode (runs only where the sandbox is usable): the production path composes inside the sandbox with read-only inputs and one writable output directory', { skip: !sandboxUsable }, async () => {
+  const m = media(); const out = await new FfmpegHybridCompositor({ fontFile: FONT }).compose({ source: m.source, storyboard: board({ product_image: m.image }), profile: profile('9:16') }); const info = probe(out); const v = info.streams.filter((s) => s.codec_type === 'video'); assert.equal(v[0].codec_name, 'h264'); assert.deepEqual([v[0].width, v[0].height], SIZES['9:16']);
+});
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
