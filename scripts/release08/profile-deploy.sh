@@ -4,7 +4,7 @@
 # adoption, verified restore, the INDETERMINATE lock, evidence invalidation. Only the profile dispatch below is new. The baseline is the bridge revision of the PREVIOUS stage (A1: the A0 revision; A2: the A1 revision),
 # the upstream API revision and its tag stay those accepted at A0, and nothing here touches the API service, the database, secrets or IAM.
 PROFILE=${1:-}; CMD=${2:-}
-case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-deploy.sh A1|A2 bridge|shift-bridge|rollback-bridge|check-templates" >&2; exit 1;; esac
+case "$PROFILE" in A1) LC=a1; PREV=a0;; A2) LC=a2; PREV=a1;; *) echo "STOP: usage: profile-deploy.sh A1|A2 bridge|shift-bridge|rollback-bridge|check-templates|verify-live" >&2; exit 1;; esac
 LIB="${BG_LIB:-$(cd "$(dirname "$0")" && pwd)/a0-lib.sh}"; [ -r "$LIB" ] || { echo "STOP: the reviewed A0 helper library is missing: $LIB" >&2; exit 1; }
 . "$LIB"
 API_TAG=a0-dfd49116; TAG="$LC-dfd49116"; STATE="$PRIV/$LC-state.json"; EVID="$PRIV/$LC-smoke-evidence.json"; LOCKF="$PRIV/$LC-indeterminate.json"; A0STATE="$PRIV/a0-state.json"; PSTATE="$PRIV/$PREV-state.json"
@@ -141,6 +141,25 @@ case "$CMD" in
   if ! J=$(read_svc "$BRIDGE_SVC") || ! traffic_exact "$J" "$REV"; then
     restore_baseline "the post-shift read failed, was malformed or did not show $REV at 100%"; die "the shift could not be verified and was rolled back (RECOVERED above): nothing is shifted"; fi
   echo "bridge now serves $PROFILE revision $REV (digest $DIG). Rollback: bash profile-deploy.sh $PROFILE rollback-bridge";;
+ verify-live)
+  # READ-ONLY independent verification of the LIVE A1 state before the pinned campaign request (nothing is changed). The expected values are fixed here (the founder-approved A1 deployment); the A1_EXPECT_* overrides exist only for disposable tests and cannot cross the runner's isolated launcher.
+  [ "$PROFILE" = A1 ] || die "verify-live is the A1 pre-creation check"
+  : "${BRIDGE_REF:?export BRIDGE_REF}"; [ -s "$STATE" ] || die "the A1 state is missing"
+  EXP_REV=${A1_EXPECT_REVISION:-bizgenie-studio-bridge-staging-00008-nuj}; EXP_API=${A1_EXPECT_API_REVISION:-bizgenie-api-staging-00035-juq}; EXP_BODY=${A1_EXPECT_BODY_SHA256:-e6efb9c8ede23190651e72cd15d4053576126f0ae9d00e818239ac34bb9d14a6}
+  REV=$(jq -r '.bridgeRevision // ""' "$STATE"); DIG=$(jq -r '.bridgeDigest // ""' "$STATE")
+  [ "$REV" = "$EXP_REV" ] || die "the A1 state does not record the approved A1 bridge revision $EXP_REV"
+  [ "$APIREV" = "$EXP_API" ] || die "the recorded API revision is not the approved $EXP_API"
+  [ "$(jq -r '.bodySha256 // ""' "$STATE")" = "$EXP_BODY" ] || die "the recorded campaign body pin is not the approved e6efb9c8… hash"
+  RES=$(resolve_ref "$BRIDGE_REF"); [ "${RES#* }" = "$DIG" ] && [ "${RES% *}" = "$(state_get bridgeParentDigest)" ] || die "the verified approved image digests (parent and runtime) differ from the recorded A1 digests"
+  J=$(read_svc "$BRIDGE_SVC") || die "cannot read the bridge service"; traffic_exact "$J" "$REV" || die "the bridge is not serving exactly $REV at 100%"; [ "$(serving "$J")" = "$REV" ] || die "the bridge serving revision is not $REV"
+  [ "$(revdigest "$REV")" = "$DIG" ] || die "the live runtime digest of $REV differs from the accepted digest"
+  RJ=$(read_rev "$REV") || die "cannot read revision $REV"; ready "$RJ" || die "$REV is not Ready"
+  jq -e '[.spec.containers[0].env[]? | select(.name | test("^BG_BRIDGE_ALLOW_(WRITES|GENERATION_CONFIRMATION|SOCIAL_WRITES|STRIPE_CHECKOUT|WORKSPACE_BOOTSTRAP|DRAFT_WORKFLOW)$")) | .value == "false"] | length == 6 and all' <<<"$RJ" >/dev/null || die "the live revision does not carry all six broad permissions as false"
+  jq -e '[.spec.containers[0].env[]? | select(.name | test("^BG_BRIDGE_ALLOW_FOUNDER_(ONBOARDING|RECOMMENDATIONS|CAMPAIGN_ROOT)$")) | .value == "true"] | length == 3 and all' <<<"$RJ" >/dev/null || die "the live revision does not carry exactly the three A1 founder permissions as true"
+  [ "$(jq -r '[.spec.containers[]?.env[]? | select(.name == "BG_BRIDGE_REVISION") | .value][0] // ""' <<<"$RJ")" = "$EXP_API" ] || die "the live bridge is not pinned to the approved API revision $EXP_API"
+  [ "$(jq -r '[.spec.containers[]?.env[]? | select(.name == "BG_BRIDGE_FOUNDER_CAMPAIGN_BODY_SHA256") | .value][0] // ""' <<<"$RJ")" = "$EXP_BODY" ] || die "the live bridge campaign pin is not the approved body hash"
+  verify_api_tag "$APIREV" "$APIDIG"
+  echo "LIVE VERIFIED (read-only): bridge $REV serves 100%, Ready, runtime and parent digests match the accepted record, six broad permissions false, three A1 founder permissions true, pinned to API $EXP_API (tag intact, API baseline serving, Ready), campaign pin e6efb9c8 equals the approved hash";;
  rollback-bridge)
   [ "$(revdigest "$BASE_BRIDGE_REV")" = "$BASE_BRIDGE_DIGEST" ] || die "recorded rollback revision digest mismatch: do not roll back blindly"
   invalidate_downstream
@@ -148,5 +167,5 @@ case "$CMD" in
   if ! gcloud run services update-traffic "$BRIDGE_SVC" --project="$P" --region="$R" --to-revisions="$BASE_BRIDGE_REV=100"; then mark_indeterminate "the rollback command failed"; fi
   baseline_readback_ok || mark_indeterminate "the rollback did not settle: exact baseline readback failed"
   rm -f "$LOCKF"; echo "bridge restored to $BASE_BRIDGE_REV (verified by exact readback); any INDETERMINATE lock is cleared";;
- *) die "usage: profile-deploy.sh A1|A2 bridge|shift-bridge|rollback-bridge|check-templates";;
+ *) die "usage: profile-deploy.sh A1|A2 bridge|shift-bridge|rollback-bridge|check-templates|verify-live";;
 esac
