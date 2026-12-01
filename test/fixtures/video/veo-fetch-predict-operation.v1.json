@@ -1,0 +1,10 @@
+{
+  "_provenance": "DOCUMENTED-CONTRACT FIXTURE (google.longrunning.Operation, proto3 JSON: `done` is omitted while false). NOT a captured production payload: replace/confirm with ~/.bg-private/veo-response-schema.captured.json from scripts/video/veo-response-diagnostic.js. Placeholders: {{OP}} operation name, {{PREFIX}} configured output prefix.",
+  "processing_done_omitted": { "name": "{{OP}}" },
+  "processing_done_omitted_with_metadata": { "name": "{{OP}}", "metadata": { "@type": "type.googleapis.com/google.cloud.aiplatform.v1.GenerateVideoResponse" } },
+  "processing_done_false": { "name": "{{OP}}", "done": false },
+  "completed_one_video": { "name": "{{OP}}", "done": true, "response": { "@type": "type.googleapis.com/cloud.ai.large_models.vision.GenerateVideoResponse", "raiMediaFilteredCount": 0, "videos": [ { "gcsUri": "{{PREFIX}}sample_0.mp4", "mimeType": "video/mp4" } ] } },
+  "completed_gcsUris_form": { "name": "{{OP}}", "done": true, "response": { "gcsUris": [ "{{PREFIX}}sample_0.mp4" ] } },
+  "safety_filtered_no_video": { "name": "{{OP}}", "done": true, "response": { "raiMediaFilteredCount": 1, "raiMediaFilteredReasons": [ "code" ] } },
+  "provider_failure": { "name": "{{OP}}", "done": true, "error": { "code": 13, "message": "internal" } }
+}
