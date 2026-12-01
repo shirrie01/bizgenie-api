@@ -1,0 +1,116 @@
+{
+ "billing.services.list": {
+  "discovery": "cloudbilling v1",
+  "revision": "20261106",
+  "method": "GET",
+  "path": "v1/services",
+  "pattern": {},
+  "request": null,
+  "response": "ListServicesResponse"
+ },
+ "billing.services.skus.list": {
+  "discovery": "cloudbilling v1",
+  "revision": "20261106",
+  "method": "GET",
+  "path": "v1/{+parent}/skus",
+  "pattern": {
+   "parent": "^services/[^/]+$"
+  },
+  "request": null,
+  "response": "ListSkusResponse"
+ },
+ "aiplatform.predictLongRunning": {
+  "discovery": "aiplatform v1",
+  "revision": "20261124",
+  "method": "POST",
+  "path": "v1/{+endpoint}:predictLongRunning",
+  "pattern": {
+   "endpoint": "^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/[^/]+$"
+  },
+  "request": "GoogleCloudAiplatformV1PredictLongRunningRequest",
+  "response": "GoogleLongrunningOperation"
+ },
+ "aiplatform.fetchPredictOperation": {
+  "discovery": "aiplatform v1",
+  "revision": "20261124",
+  "method": "POST",
+  "path": "v1/{+endpoint}:fetchPredictOperation",
+  "pattern": {
+   "endpoint": "^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/[^/]+$"
+  },
+  "request": "GoogleCloudAiplatformV1FetchPredictOperationRequest",
+  "response": "GoogleLongrunningOperation"
+ },
+ "aiplatform.publishers.models.get": {
+  "discovery": "aiplatform v1beta1",
+  "revision": "20261124",
+  "method": "GET",
+  "path": "v1beta1/{+name}",
+  "pattern": {
+   "name": "^publishers/[^/]+/models/[^/]+$"
+  },
+  "request": null,
+  "response": "GoogleCloudAiplatformV1beta1PublisherModel"
+ },
+ "crm.projects.testIamPermissions": {
+  "discovery": "cloudresourcemanager v1",
+  "revision": "20261115",
+  "method": "POST",
+  "path": "v1/projects/{resource}:testIamPermissions",
+  "pattern": {},
+  "request": "TestIamPermissionsRequest",
+  "response": "TestIamPermissionsResponse"
+ },
+ "serviceusage.services.get": {
+  "discovery": "serviceusage v1",
+  "revision": "20261107",
+  "method": "GET",
+  "path": "v1/{+name}",
+  "pattern": {
+   "name": "^[^/]+/[^/]+/services/[^/]+$"
+  },
+  "request": null,
+  "response": "GoogleApiServiceusageV1Service"
+ },
+ "serviceusage.consumerQuotaMetrics.list": {
+  "discovery": "serviceusage v1beta1",
+  "revision": "20261107",
+  "method": "GET",
+  "path": "v1beta1/{+parent}/consumerQuotaMetrics",
+  "pattern": {
+   "parent": "^[^/]+/[^/]+/services/[^/]+$"
+  },
+  "request": null,
+  "response": "ListConsumerQuotaMetricsResponse"
+ },
+ "storage.buckets.get": {
+  "discovery": "storage v1",
+  "revision": "20261114",
+  "method": "GET",
+  "path": "b/{bucket}",
+  "pattern": {},
+  "request": null,
+  "response": "Bucket"
+ },
+ "storage.buckets.getIamPolicy": {
+  "discovery": "storage v1",
+  "revision": "20261114",
+  "method": "GET",
+  "path": "b/{bucket}/iam",
+  "pattern": {},
+  "request": null,
+  "response": "Policy"
+ },
+ "billing.noServiceGetInV1": true,
+ "_note": "Extracted from Google API discovery documents on 1 Dec 2026 (https://<api>.googleapis.com/$discovery/rest?version=...). Veo request parameter names are free-form in discovery and rest on the existing, previously reviewed adapter contract.",
+ "aiplatform.v1.hasPublisherModelGet": false,
+ "storage.objects.get": {
+  "discovery": "storage v1",
+  "revision": "20261114",
+  "method": "GET",
+  "path": "b/{bucket}/o/{object}",
+  "pattern": {},
+  "request": null,
+  "response": "Object"
+ }
+}
