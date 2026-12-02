@@ -43,7 +43,7 @@ function loaderFor(allowed_uses, intake, now = NOW) {
   const repository = new InMemoryMediaAssetRepository(); const reads = [];
   const storage = { bucket: 'media-bucket', download: async (x) => { reads.push(x); return png; } };
   return { reads, repository, intake, build: async () => {
-    await repository.create({ asset_id: ID, tenant_id: scope.tenant_id, project_id: scope.project_id, brand_id: scope.brand_id, source_kind: 'reference', media_kind: 'image', storage_bucket: 'media-bucket', storage_key: objectKey({ tenantId: scope.tenant_id, projectId: scope.project_id, mediaKind: 'image', assetId: ID, extension: 'png' }), mime_type: 'image/png', allowed_uses, status: 'active', created_at: NOW.toISOString() });
+    await repository.create({ asset_id: ID, tenant_id: scope.tenant_id, project_id: scope.project_id, brand_id: scope.brand_id, source_kind: 'reference', media_kind: 'image', storage_bucket: 'media-bucket', storage_key: objectKey({ tenantId: scope.tenant_id, projectId: scope.project_id, mediaKind: 'image', assetId: ID, extension: 'png' }), mime_type: 'image/png', allowed_uses, status: 'active', ...(intake ? {} : { internal_release_path: 'platform_reference_ingest' }) /* no intake row: only an approved internal path is releasable (C-4) */, created_at: NOW.toISOString() });
     if (intake) repository.setIntake(ID, intake);
     return new RightsAwareMediaReferenceLoader({ repository, storage, delivery: 'bytes', now: () => now });
   } };
@@ -98,6 +98,6 @@ test('M-C1 Postgres repository and quote rights(): the predicate is in the SQL, 
 });
 
 test('the SQL predicate is the allow-list twin of decideRelease (shape): no C5 column is referenced directly so it is valid before the migration', () => {
-  const sql = providerReleaseSql('i', '$7'); assert.ok(!/\bi\.(use_scope|rights_basis|expires_at|people_present|consent_ref)\b/.test(sql)); assert.ok(sql.includes('i.asset_id is null'));
+  const sql = providerReleaseSql('i', '$7'); assert.ok(!/\bi\.(use_scope|rights_basis|expires_at|people_present|consent_ref)\b/.test(sql)); assert.ok(sql.includes('i.asset_id is not null'));
   assert.equal(decideRelease({ asset: { tenant_id: 't', state: 'ready' }, destination: { kind: 'generation_provider', tenant_id: 't' }, now: NOW }).allowed, true);
 });

@@ -15,7 +15,7 @@ async function integrationFixture({ kind = "image", allowedOrigins = ["https://s
   const referenceKey = objectKey({tenantId:"tenant_a",projectId:"project_a",mediaKind:"image",assetId:referenceId,extension:"png"});
   state.objects.set(referenceKey,{data:PNG,mime:"image/png",generation:"99"});
   const mediaRepository = new InMemoryMediaAssetRepository();
-  await mediaRepository.create({asset_id:referenceId,tenant_id:"tenant_a",project_id:"project_a",brand_id:"brand_a",source_kind:"reference",media_kind:"image",storage_bucket:bucket,storage_key:referenceKey,mime_type:"image/png",allowed_uses:["image.generate.reference","video.generate.reference","campaign.preview"],status:"active",created_at:NOW});
+  await mediaRepository.create({asset_id:referenceId,tenant_id:"tenant_a",project_id:"project_a",brand_id:"brand_a",source_kind:"reference",media_kind:"image",storage_bucket:bucket,storage_key:referenceKey,mime_type:"image/png",allowed_uses:["image.generate.reference","video.generate.reference","campaign.preview"],status:"active",internal_release_path:"platform_reference_ingest",created_at:NOW});
   const storage = new GoogleCloudMediaStorage({bucket,accessTokenProvider:async()=>"fixture-gcs-token",fetchImpl:async(url,init={})=>{
     const u=new URL(url);state.storage.push({url,init});
     if(u.pathname.startsWith("/upload/")){
