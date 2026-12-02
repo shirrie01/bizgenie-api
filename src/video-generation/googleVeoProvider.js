@@ -170,7 +170,7 @@ class GoogleVertexVeoProvider extends VideoGenerationProvider {
     if (![4, 6, 8].includes(durationSeconds) || typeof operationName !== "string" || !this.operationPattern(model).test(operationName)) throw new VideoProviderRejectedError();
     const response = await this.transport.post(this.endpoint(model, "fetchPredictOperation"), { operationName });
     const payload = unwrap(response);
-    if (!payload || payload.name !== operationName || typeof payload.done !== "boolean") throw new VideoProviderResponseError();
+    if (!payload || typeof payload !== "object" || payload.name !== operationName) throw new VideoProviderResponseError();
     const common = {
       provider: GOOGLE_VEO_PROVIDER,
       provider_job_id: operationName,
@@ -178,12 +178,34 @@ class GoogleVertexVeoProvider extends VideoGenerationProvider {
       diagnostics: safeDiagnostics(response, payload),
       cost_evidence: this.costEvidence(operationName, model, transactionCorrelationId),
     };
-    if (!payload.done) return { ...common, status: "processing" };
+    // google.longrunning.Operation is proto3 JSON: `done` is OMITTED while the operation is still running (false is the default and is not serialised).
+    // Treating a missing `done` as malformed rejected every in-progress response while the provider kept generating (BG-VIDEO-QUICK-PROOF-01). A missing `done` is
+    // therefore "processing" ONLY when the operation carries no outcome; an outcome (response/error) without done:true, or a non-boolean done, stays invalid.
+    const hasOutcome = payload.response !== undefined || payload.error !== undefined;
+    if (payload.done === undefined || payload.done === false) {
+      if (hasOutcome) throw new VideoProviderResponseError();
+      return { ...common, status: "processing" };
+    }
+    if (payload.done !== true) throw new VideoProviderResponseError();
     if (payload.error) return { ...common, status: "failed", error_code: "VIDEO_PROVIDER_FAILED" };
-    const video = payload.response?.videos?.[0];
-    const gcsUri = video?.gcsUri || payload.response?.gcsUris?.[0];
-    const mimeType = video?.mimeType || "video/mp4";
-    if (typeof gcsUri !== "string" || !/^gs:\/\/[^/]+\/.+/i.test(gcsUri) || mimeType !== "video/mp4") throw new VideoProviderResponseError();
+    const result = payload.response;
+    if (!result || typeof result !== "object" || Array.isArray(result)) throw new VideoProviderResponseError();
+    const videos = Array.isArray(result.videos) ? result.videos : undefined;
+    const uris = Array.isArray(result.gcsUris) ? result.gcsUris : undefined;
+    const assets = videos ?? uris ?? [];
+    if (assets.length === 0) {
+      // Every sample removed by the provider's safety filters: a definitive provider outcome with no asset, not a malformed response.
+      if (Number.isInteger(result.raiMediaFilteredCount) && result.raiMediaFilteredCount > 0) return { ...common, status: "failed", error_code: "VIDEO_PROVIDER_FAILED" };
+      throw new VideoProviderResponseError();
+    }
+    // sampleCount is always 1: any additional asset is unexpected and fails closed rather than silently choosing one.
+    if (assets.length !== 1) throw new VideoProviderResponseError();
+    const video = videos ? assets[0] : { gcsUri: assets[0] };
+    if (!video || typeof video !== "object" || video.bytesBase64Encoded !== undefined) throw new VideoProviderResponseError();
+    const gcsUri = video.gcsUri;
+    const mimeType = video.mimeType || "video/mp4";
+    // The object must be a plain gs:// object beneath the configured private output prefix (a wrong bucket or prefix is never accepted).
+    if (typeof gcsUri !== "string" || !/^gs:\/\/[^/]+\/.+/i.test(gcsUri) || /[?#\\]|\.\.\/|\/\.\./.test(gcsUri) || !gcsUri.startsWith(this.outputStorageUri) || mimeType !== "video/mp4") throw new VideoProviderResponseError();
     return {
       ...common,
       status: "completed",
