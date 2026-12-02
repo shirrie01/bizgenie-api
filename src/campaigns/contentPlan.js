@@ -20,14 +20,14 @@ const LABEL = Object.freeze({ instagram: "Instagram", facebook: "Facebook", link
 
 // day, purpose, audience lane, destination and format. `scheduled` false = campaign asset, not a post.
 const ARC = Object.freeze([
-  { key: "key-visual", day: null, post: false, theme: "Campaign key visual", lane: "both", platform: "instagram", placement: "feed", format: "image", at: null },
-  { key: "d1", day: 1, post: true, theme: "Meet the brand", lane: "consumer", platform: "instagram", placement: "feed", format: "image", at: "09:00" },
-  { key: "d2", day: 2, post: true, theme: "Flavour in motion", lane: "consumer", platform: "tiktok", placement: "feed", format: "video", at: "12:00" },
-  { key: "d3", day: 3, post: true, theme: "Retailer enquiry: stock the brand", lane: "trade", platform: "linkedin", placement: "feed", format: "image", at: "08:30" },
-  { key: "d4", day: 4, post: true, theme: "Why this brand: value and positioning", lane: "both", platform: "facebook", placement: "feed", format: "video", at: "11:00" },
-  { key: "d5", day: 5, post: true, theme: "Product spotlight", lane: "consumer", platform: "instagram", placement: "feed", format: "image", at: "09:00" },
-  { key: "d6", day: 6, post: true, theme: "For retailers: how to enquire", lane: "trade", platform: "linkedin", placement: "feed", format: "video", at: "08:30" },
-  { key: "d7", day: 7, post: true, theme: "Week recap: try it or stock it", lane: "both", platform: "facebook", placement: "feed", format: "image", at: "10:00" },
+  { key: "key-visual", purpose: "key_visual", day: null, post: false, theme: "Campaign key visual", lane: "both", platform: "instagram", placement: "feed", format: "image", at: null },
+  { key: "d1", purpose: "brand_intro", day: 1, post: true, theme: "Meet the brand", lane: "consumer", platform: "instagram", placement: "feed", format: "image", at: "09:00" },
+  { key: "d2", purpose: "motion", day: 2, post: true, theme: "Flavour in motion", lane: "consumer", platform: "tiktok", placement: "feed", format: "video", at: "12:00" },
+  { key: "d3", purpose: "trade_enquiry", day: 3, post: true, theme: "Retailer enquiry: stock the brand", lane: "trade", platform: "linkedin", placement: "feed", format: "image", at: "08:30" },
+  { key: "d4", purpose: "positioning", day: 4, post: true, theme: "Why this brand: value and positioning", lane: "both", platform: "facebook", placement: "feed", format: "video", at: "11:00" },
+  { key: "d5", purpose: "product", day: 5, post: true, theme: "Product spotlight", lane: "consumer", platform: "instagram", placement: "feed", format: "image", at: "09:00" },
+  { key: "d6", purpose: "trade_howto", day: 6, post: true, theme: "For retailers: how to enquire", lane: "trade", platform: "linkedin", placement: "feed", format: "video", at: "08:30" },
+  { key: "d7", purpose: "recap", day: 7, post: true, theme: "Week recap: try it or stock it", lane: "both", platform: "facebook", placement: "feed", format: "image", at: "10:00" },
 ]);
 
 function offsetMinutes(timeZone, utcMillis) {
@@ -70,7 +70,7 @@ function isRealDate(value) {
   return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
 }
 
-function buildContentPlan({ campaign, brandBrain, startDate }) {
+function buildContentPlan({ campaign, brandBrain, startDate, mix = null }) {
   if (!campaign || typeof campaign !== "object" || !campaign.campaign_id) throw new Error("PLAN_CAMPAIGN_REQUIRED");
   if (!brandBrain || typeof brandBrain !== "object" || !clean(brandBrain.name)) throw new Error("PLAN_BRAND_BRAIN_REQUIRED");
   if (!isRealDate(startDate)) throw new Error("PLAN_START_DATE_INVALID");
@@ -99,7 +99,15 @@ function buildContentPlan({ campaign, brandBrain, startDate }) {
   const fence = `Never state or imply: testimonials, ratings, certifications, retailer or distributor partnerships, awards, or any unapproved health, sugar-content, calorie or nutritional claim (only the approved facts above may be stated)${prohibited.length ? `; also avoid: ${prohibited.join("; ")}` : ""}.`;
   const contextLine = [description && `About: ${description}`, positioning && `Positioning: ${positioning}`, audienceSummary && `Audience: ${audienceSummary}`, tone && `Tone: ${tone}`, differentiators.length && `Differentiators: ${differentiators.join("; ")}`].filter(Boolean).join(" | ");
 
-  const items = ARC.map((slotDef, index) => {
+  // Optional creative mix (creativeMix.selectCreativeMix): may change a slot's FORMAT and execution mode only; platform, day, time and lane stay the plan's. Absent => the original arc.
+  const mixByKey = new Map();
+  if (mix !== null) {
+    if (!mix || mix.contract_version !== "creative-mix.v1" || !Array.isArray(mix.slots) || mix.slots.length !== ARC.length) throw new Error("PLAN_MIX_INVALID");
+    for (const entry of mix.slots) { const arcSlot = ARC.find((slotDef) => slotDef.key === entry.key); if (!arcSlot || !["text", "image", "video"].includes(entry.format) || mixByKey.has(entry.key) || !LABEL[entry.platform] || entry.placement !== "feed" && entry.platform !== arcSlot.platform) throw new Error("PLAN_MIX_INVALID"); mixByKey.set(entry.key, entry); }
+  }
+  const items = ARC.map((arcSlot, index) => {
+    const picked = mixByKey.get(arcSlot.key);
+    const slotDef = picked ? { ...arcSlot, format: picked.format, platform: picked.platform, placement: picked.placement } : arcSlot;
     const date = slotDef.day ? addDays(startDate, slotDef.day - 1) : null;
     const tuple = `${slotDef.platform}.${slotDef.placement}`;
     if (!PREVIEW_TUPLES[slotDef.format].includes(tuple)) throw new Error("PLAN_DESTINATION_UNSUPPORTED");
@@ -117,7 +125,7 @@ function buildContentPlan({ campaign, brandBrain, startDate }) {
     // it cannot attach AI text to a media item). Only the media asset is a priced generation step.
     const steps = [{ execution_class: CLASS_BY_FORMAT[slotDef.format], purpose: `${slotDef.format}_asset` }];
     const mediaBrief = [
-      `${slotDef.format === "video" ? "Short vertical-safe product video" : "Single branded image"} for ${brand} on ${LABEL[slotDef.platform]}: ${slotDef.theme}.`,
+      `${slotDef.format === "video" ? "Short vertical-safe product video" : slotDef.format === "text" ? "Short text post" : "Single branded image"} for ${brand} on ${LABEL[slotDef.platform]}: ${slotDef.theme}.`,
       goal && `Campaign goal: ${goal}.`,
       contextLine,
       factsLine,
@@ -141,6 +149,8 @@ function buildContentPlan({ campaign, brandBrain, startDate }) {
       initial_content: initialContent,
       generation_steps: steps.map((step) => ({ ...step, execution_brief: clip(mediaBrief, 4000) })),
       execution_mode_options: slotDef.format === "video" ? ["ai", "hybrid"] : ["ai"],
+      ...(picked && slotDef.format === "video" ? { recommended_execution_mode: picked.execution_mode === "hybrid" ? "hybrid" : "ai" } : {}),
+      ...(picked ? { mix_reasons: picked.reasons } : {}),
       cta,
       schedule: slotDef.post ? slot(timeZone, date, slotDef.at) : null,
       measurement: { utm_campaign: `${campaignSlug}-wk1`, utm_source: slotDef.platform, utm_content: slotDef.post ? `day${slotDef.day}-${slotDef.format}` : "key-visual" },
@@ -148,7 +158,7 @@ function buildContentPlan({ campaign, brandBrain, startDate }) {
   });
 
   const countClass = (cls) => items.reduce((total, item) => total + item.generation_steps.filter((step) => step.execution_class === cls).length, 0);
-  const requirements = { "text.standard": 0, "image.normal": countClass("image.normal"), "video.normal": countClass("video.normal") };
+  const requirements = { "text.standard": countClass("text.standard"), "image.normal": countClass("image.normal"), "video.normal": countClass("video.normal") };
   return {
     contract_version: CONTRACT,
     pack: PACK,
@@ -163,8 +173,9 @@ function buildContentPlan({ campaign, brandBrain, startDate }) {
       week_arc: items.filter((item) => item.is_post).map((item) => ({ day: item.day, theme: item.theme, platform: item.content_item.platform, format: item.content_item.format })),
       funnel: "Awareness (days 1, 2, 5) → consideration (days 4, 7) → trade enquiry (days 3, 6, 7)",
     },
+    ...(mix ? { creative_mix: { contract_version: mix.contract_version, objective: mix.objective, totals: mix.totals, estimated_credits: mix.estimated_credits, downgraded: mix.downgraded, spends_credits: false } } : {}),
     items,
-    totals: { posts: items.filter((item) => item.is_post).length, content_items: items.length, images: items.filter((item) => item.content_item.format === "image").length, videos: items.filter((item) => item.content_item.format === "video").length, text_generations: 0, copy: "template_draft_editable" },
+    totals: { posts: items.filter((item) => item.is_post).length, content_items: items.length, images: items.filter((item) => item.content_item.format === "image").length, videos: items.filter((item) => item.content_item.format === "video").length, text_generations: countClass("text.standard"), copy: "template_draft_editable" },
     credit_requirements: { by_execution_class: requirements, pricing: "Prices are server-owned: multiply these counts by your plan's published execution-class prices (see credit preview). Nothing is reserved until you confirm each quote." },
     measurement_plan: {
       capture: "Customer-attested counts recorded per published post through the existing measurement route; BizGenie never invents performance.",
@@ -183,4 +194,4 @@ function buildContentPlan({ campaign, brandBrain, startDate }) {
   };
 }
 
-module.exports = { CONTRACT, PACK, PREVIEW_TUPLES, CLASS_BY_FORMAT, buildContentPlan, isRealDate };
+module.exports = { CONTRACT, PACK, PREVIEW_TUPLES, CLASS_BY_FORMAT, ARC, buildContentPlan, isRealDate };
