@@ -103,13 +103,14 @@ test('every tool failure fails closed with a stable code and never returns a par
     ['spawn throws', fakes({ behave: { throwOnSpawn: true } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
     ['spawn error event', fakes({ behave: { error: true } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
     ['bwrap namespace denial', fakes({ behave: { stderr: 'bwrap: No permissions to create new namespace', code: 1 } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
+    ['m-C-regex: a hostile tool printing the words mid-stream is invalid input, not a retryable 503', fakes({ behave: { stderr: 'x\nbwrap: pretend\nmore', code: 1 } }), 'FINGERPRINT_INPUT_INVALID'],
     ['tool missing (127)', fakes({ behave: { code: 127 } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
     ['ffmpeg non-zero exit', fakes({ behave: { code: 1 } }), 'FINGERPRINT_INPUT_INVALID'],
     ['killed by signal', fakes({ behave: { signal: 'SIGKILL', code: null } }), 'FINGERPRINT_INPUT_INVALID'],
     ['output missing', fakes({ behave: { write: { scenes: null } } }), 'FINGERPRINT_INPUT_INVALID'],
     ['palette output wrong size', fakes({ behave: { write: { palette: Buffer.alloc(100) } } }), 'FINGERPRINT_INPUT_INVALID'],
   ];
-  for (const [name, f, code] of cases) { if (process.env.DBG) console.error('case', name); await assert.rejects(run(f), (e) => e.code === code, name); }
+  for (const [name, f, code] of cases) { await assert.rejects(run(f), (e) => e.code === code, name); }
 });
 test('timeout kills the child and fails closed', async () => { const f = fakes({ behave: { hang: true } }); await assert.rejects(run(f, { timeoutMs: 20 }), { code: 'FINGERPRINT_INPUT_INVALID' }); });
 test('a symlink planted in the output directory is refused', async () => {

@@ -22,16 +22,20 @@ const ExtensionShape = Object.freeze({
   expires_at: z.string().datetime({ offset: true }).optional(),
 });
 
+const present = (b) => FIELDS.filter((k) => b[k] !== undefined);
+
 // Cross-field coherence. Runs only on supplied fields, so absent fields can never fail.
 function refineExtension(b, ctx) {
   const bad = (path, message) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
   if (b.people_present === true && !b.consent_ref) bad('consent_ref', 'consent_ref is required when people_present is true');
+  // Safe default for an omitted people_present: declaring any rights fact without saying whether people appear is rejected, unless the
+  // intake is reference-only (never released to a provider, so consent is moot). Requests with no C5 field are untouched (back-compat).
+  if (b.people_present === undefined && present(b).length > 0 && b.rights_basis !== 'reference_only' && b.use_scope !== 'reference_only') bad('people_present', 'people_present must be declared when rights fields are supplied');
   if (b.rights_basis === 'licensed' && !b.licence_ref) bad('licence_ref', 'licence_ref is required when rights_basis is licensed');
   if (b.rights_basis === 'reference_only' && b.use_scope === 'brand_asset') bad('use_scope', 'a reference_only rights basis cannot be a brand_asset');
   if ((b.use_scope === 'reference_only' || b.rights_basis === 'reference_only') && b.retention_class === 'brand') bad('retention_class', 'reference-only material cannot use the brand retention class');
 }
 
-const present = (b) => FIELDS.filter((k) => b[k] !== undefined);
 
 // Returns the columns to store (only supplied ones; use_scope is derived from a reference_only rights basis so the stored row is self-describing).
 function extensionColumns(b, now = new Date()) {

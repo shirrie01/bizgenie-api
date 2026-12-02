@@ -326,7 +326,8 @@ class DurableMediaAssetStore {
 }
 
 class RightsAwareMediaReferenceLoader {
-  constructor({ repository, storage, delivery }) {
+  constructor({ repository, storage, delivery, now = () => new Date() }) {
+    this.now = now;
     this.repository = repository;
     this.storage = storage;
     this.delivery = delivery;
@@ -340,6 +341,7 @@ class RightsAwareMediaReferenceLoader {
       brandId: request?.brand_id,
       requiredRight: request?.required_right,
       mediaKind: "image",
+      now: this.now(),
     });
     if (!asset) throw new MediaAssetUnavailableError();
     if (this.delivery === "gcs") {
