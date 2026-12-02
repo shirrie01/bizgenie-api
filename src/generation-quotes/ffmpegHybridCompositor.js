@@ -14,7 +14,7 @@ const { QuoteError } = require('./service');
 const sandbox = require('../media/hardenedSandbox'); // contract C1: the one hardening helper (argv, run, immutable copy, regular-file read)
 
 const MiB = 1024 * 1024;
-const LIMITS = Object.freeze({ sourceBytes: 64 * MiB, audioBytes: 5 * MiB, imageBytes: 5 * MiB, outputBytes: 16 * MiB, timeoutMs: 90000, shots: 6, captions: 12, captionLine: 45, captionLines: 2, minShot: 0.5, maxDuration: 60, cpuSeconds: 120, addressSpace: 3072 * MiB });
+const LIMITS = Object.freeze({ sourceBytes: 64 * MiB, audioBytes: 5 * MiB, imageBytes: 5 * MiB, outputBytes: 16 * MiB, timeoutMs: 90000, shots: 6, clips: 6, clipsTotalBytes: 96 * MiB, captions: 12, captionLine: 45, captionLines: 2, minShot: 0.5, maxDuration: 60, cpuSeconds: 120, addressSpace: 3072 * MiB });
 const SIZES = Object.freeze({ '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [720, 720], '4:5': [576, 720] });
 const CORNERS = Object.freeze({ bottom_right: 'x=W-w-W*0.04:y=H-h-H*0.12', bottom_left: 'x=W*0.04:y=H-h-H*0.12', top_right: 'x=W-w-W*0.04:y=H*0.08', top_left: 'x=W*0.04:y=H*0.08' });
 const CAPTION_LINE = /^[\p{L}\p{N} .,!?:;'’£%&()\-–]+$/u;
@@ -41,14 +41,22 @@ function validateHero(h, duration) {
 
 function validateStoryboard(storyboard, profile, { allowVoiceover }) {
   if (!storyboard || typeof storyboard !== 'object') fail('COMPOSITION_STORYBOARD_INVALID');
-  const allowedKeys = new Set(['shots', 'captions', 'accent_color', 'product_image', 'product_position', 'voiceover', 'hero_packshot']);
+  const allowedKeys = new Set(['shots', 'captions', 'accent_color', 'product_image', 'product_position', 'voiceover', 'hero_packshot', 'clips']);
   for (const k of Object.keys(storyboard)) if (!allowedKeys.has(k)) fail('COMPOSITION_STORYBOARD_INVALID');
   const duration = profile && profile.duration_seconds, ratio = profile && profile.aspect_ratio;
   if (typeof duration !== 'number' || !(duration > 0) || duration > LIMITS.maxDuration || !SIZES[ratio]) fail('COMPOSITION_PROFILE_UNSUPPORTED');
   const shots = storyboard.shots;
   if (!Array.isArray(shots) || shots.length < 1 || shots.length > LIMITS.shots) fail('COMPOSITION_STORYBOARD_INVALID');
+  // Scene replacement (BG-ACC-01 lane A): optional `clips` (1-6 MP4 buffers, each gated like `source`, bounded in total); a shot picks one with `clip` (integer index, default 0).
+  // Without `clips` the single `source` is clip 0 and any other index is refused.
+  const clipsIn = storyboard.clips;
+  if (clipsIn !== undefined) {
+    if (!Array.isArray(clipsIn) || clipsIn.length < 1 || clipsIn.length > LIMITS.clips) fail('COMPOSITION_STORYBOARD_INVALID');
+    let bytes = 0; for (const c of clipsIn) { if (!isMp4(c) || c.length > LIMITS.sourceBytes) fail('COMPOSITION_CLIP_INVALID'); bytes += c.length; } if (bytes > LIMITS.clipsTotalBytes) fail('COMPOSITION_CLIP_INVALID');
+  }
+  const clipCount = clipsIn === undefined ? 1 : clipsIn.length;
   let total = 0;
-  for (const s of shots) { if (!s || typeof s !== 'object' || Object.keys(s).some((k) => !['start', 'end'].includes(k))) fail('COMPOSITION_STORYBOARD_INVALID'); const a = num(s.start), b = num(s.end); if (a < 0 || b - a < LIMITS.minShot) fail('COMPOSITION_STORYBOARD_INVALID'); total += b - a; }
+  for (const s of shots) { if (!s || typeof s !== 'object' || Object.keys(s).some((k) => !['start', 'end', 'clip'].includes(k))) fail('COMPOSITION_STORYBOARD_INVALID'); const a = num(s.start), b = num(s.end); if (a < 0 || b - a < LIMITS.minShot) fail('COMPOSITION_STORYBOARD_INVALID'); if (s.clip !== undefined && (!Number.isInteger(s.clip) || s.clip < 0 || s.clip >= clipCount)) fail('COMPOSITION_STORYBOARD_INVALID'); total += b - a; }
   if (Math.abs(total - duration) > 0.1) fail('COMPOSITION_STORYBOARD_DURATION_MISMATCH');
   const captions = storyboard.captions === undefined ? [] : storyboard.captions;
   if (!Array.isArray(captions) || captions.length > LIMITS.captions) fail('COMPOSITION_STORYBOARD_INVALID');
@@ -61,18 +69,22 @@ function validateStoryboard(storyboard, profile, { allowVoiceover }) {
   if (storyboard.product_image !== undefined) { if (!imageKind(storyboard.product_image) || storyboard.product_image.length > LIMITS.imageBytes) fail('COMPOSITION_PRODUCT_IMAGE_INVALID'); if (storyboard.product_position !== undefined && !CORNERS[storyboard.product_position]) fail('COMPOSITION_STORYBOARD_INVALID'); } else if (storyboard.product_position !== undefined) fail('COMPOSITION_STORYBOARD_INVALID');
   const hero = storyboard.hero_packshot === undefined ? null : validateHero(storyboard.hero_packshot, duration);
   if (storyboard.voiceover !== undefined) { if (!allowVoiceover) fail('COMPOSITION_AUDIO_NOT_ENABLED'); if (!audioKind(storyboard.voiceover) || storyboard.voiceover.length > LIMITS.audioBytes) fail('COMPOSITION_VOICEOVER_INVALID'); }
-  return { duration, ratio, shots, captions, accent: storyboard.accent_color ? storyboard.accent_color.slice(1) : null, image: storyboard.product_image, imageKind: storyboard.product_image ? imageKind(storyboard.product_image) : null, corner: storyboard.product_position || 'bottom_right', hero, voiceover: storyboard.voiceover, voiceKind: storyboard.voiceover ? audioKind(storyboard.voiceover) : null };
+  // Only referenced clips are sent to ffmpeg (ascending index, remapped); unreferenced clips are validated and dropped.
+  let planShots = shots, planClips = null;
+  if (clipsIn !== undefined) { const used = [...new Set(shots.map((s) => s.clip ?? 0))].sort((a, b) => a - b); planClips = used.map((i) => clipsIn[i]); planShots = shots.map((s) => ({ start: s.start, end: s.end, clip: used.indexOf(s.clip ?? 0) })); }
+  return { duration, ratio, shots: planShots, clips: planClips, captions, accent: storyboard.accent_color ? storyboard.accent_color.slice(1) : null, image: storyboard.product_image, imageKind: storyboard.product_image ? imageKind(storyboard.product_image) : null, corner: storyboard.product_position || 'bottom_right', hero, voiceover: storyboard.voiceover, voiceKind: storyboard.voiceover ? audioKind(storyboard.voiceover) : null };
 }
 
 // Pure and exported for tests: the exact ffmpeg argv (paths are the in-sandbox paths).
 function buildFfmpegArgs(plan, files, { fontFile }) {
-  const [W, H] = SIZES[plan.ratio]; const args = ['-nostdin', '-v', 'error', '-xerror', '-threads', '1', '-protocol_whitelist', 'file', '-format_whitelist', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0', '-i', files.source];
-  let imageIndex = -1, heroIndex = -1, audioIndex = -1, next = 1;
+  const [W, H] = SIZES[plan.ratio]; const args = ['-nostdin', '-v', 'error', '-xerror', '-threads', '1'];
+  const clipFiles = plan.clips ? files.clips : [files.source]; for (const cf of clipFiles) args.push('-protocol_whitelist', 'file', '-format_whitelist', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0', '-i', cf);
+  let imageIndex = -1, heroIndex = -1, audioIndex = -1, next = clipFiles.length;
   if (plan.image) { args.push('-protocol_whitelist', 'file', '-loop', '1', '-t', t3(plan.duration), '-i', files.image); imageIndex = next++; }
   if (plan.hero) { args.push('-protocol_whitelist', 'file', '-loop', '1', '-t', t3(plan.duration), '-i', files.hero); heroIndex = next++; }
   if (plan.voiceover) { args.push('-protocol_whitelist', 'file', '-i', files.audio); audioIndex = next++; }
   const parts = []; const labels = [];
-  plan.shots.forEach((s, i) => { parts.push(`[0:v]trim=start=${t3(s.start)}:end=${t3(s.end)},setpts=PTS-STARTPTS,scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=30[v${i}]`); labels.push(`[v${i}]`); });
+  plan.shots.forEach((s, i) => { parts.push(`[${s.clip || 0}:v]trim=start=${t3(s.start)}:end=${t3(s.end)},setpts=PTS-STARTPTS,scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=30[v${i}]`); labels.push(`[v${i}]`); });
   let cur = 'vc'; parts.push(labels.length === 1 ? `${labels[0]}null[vc]` : `${labels.join('')}concat=n=${labels.length}:v=1:a=0[vc]`);
   const chain = (filter) => { const out = `s${parts.length}`; parts.push(`[${cur}]${filter}[${out}]`); cur = out; };
   if (plan.accent) chain(`drawbox=x=0:y=0:w=iw:h=ih*0.04:color=0x${plan.accent}@0.9:t=fill`);
@@ -163,7 +175,8 @@ class FfmpegHybridCompositor {
     Object.assign(this, { id: 'ffmpeg.hybrid.h264.v1', fontFile, fontRoots, bwrap, prlimit, isolation, allowVoiceover: allowVoiceover === true, textPolicy, ffmpeg, ffprobe, timeoutMs, maxConcurrent, active: 0 });
   }
   async compose({ source, storyboard, profile }) {
-    if (!isMp4(source) || source.length > LIMITS.sourceBytes) fail('COMPOSITION_SOURCE_INVALID');
+    // With storyboard.clips the clips ARE the sources: a separate `source` would be ambiguous and is refused. Without clips, `source` is required as before.
+    if (storyboard && typeof storyboard === 'object' && storyboard.clips !== undefined) { if (source !== undefined && source !== null) fail('COMPOSITION_SOURCE_INVALID'); } else if (!isMp4(source) || source.length > LIMITS.sourceBytes) fail('COMPOSITION_SOURCE_INVALID');
     const plan = validateStoryboard(storyboard, profile, { allowVoiceover: this.allowVoiceover });
     if (this.textPolicy) { const issues = await this.textPolicy(plan.captions.map((c) => c.text)); if (Array.isArray(issues) && issues.length) fail('COMPOSITION_TEXT_POLICY_REFUSED'); }
     if (this.active >= this.maxConcurrent) fail('COMPOSITOR_BUSY', 503);
@@ -171,14 +184,14 @@ class FfmpegHybridCompositor {
     try {
       dir = await mkdtemp(path.join(tmpdir(), 'bg-hybrid-')); await chmod(dir, 0o700); const outDir = path.join(dir, 'out'); await require('node:fs/promises').mkdir(outDir, { mode: 0o777 });
       const fontReal = await realpath(this.fontFile).catch(() => null); if (!fontReal || !this.fontRoots.some((r) => fontReal.startsWith(r)) || !/\.(?:ttf|otf)$/.test(fontReal)) fail('COMPOSITOR_FONT_INVALID', 503);
-      const host = { source: path.join(dir, 'source.mp4'), image: path.join(dir, `card.${plan.imageKind || 'png'}`), hero: path.join(dir, 'hero.png'), audio: path.join(dir, `voice.${plan.voiceKind || 'wav'}`), font: fontReal, captions: plan.captions.map((_, i) => path.join(dir, `caption-${i}.txt`)) };
-      const W0 = { mode: 0o444, flag: 'wx' }; await writeFile(host.source, source, W0); if (plan.image) await writeFile(host.image, plan.image, W0); if (plan.hero) await writeFile(host.hero, plan.hero.image, W0); if (plan.voiceover) await writeFile(host.audio, plan.voiceover, W0);
+      const host = { source: path.join(dir, 'source.mp4'), clips: plan.clips ? plan.clips.map((_, i) => path.join(dir, `clip-${i}.mp4`)) : null, image: path.join(dir, `card.${plan.imageKind || 'png'}`), hero: path.join(dir, 'hero.png'), audio: path.join(dir, `voice.${plan.voiceKind || 'wav'}`), font: fontReal, captions: plan.captions.map((_, i) => path.join(dir, `caption-${i}.txt`)) };
+      const W0 = { mode: 0o444, flag: 'wx' }; if (plan.clips) { for (let i = 0; i < plan.clips.length; i++) await writeFile(host.clips[i], plan.clips[i], W0); } else await writeFile(host.source, source, W0); if (plan.image) await writeFile(host.image, plan.image, W0); if (plan.hero) await writeFile(host.hero, plan.hero.image, W0); if (plan.voiceover) await writeFile(host.audio, plan.voiceover, W0);
       for (let i = 0; i < plan.captions.length; i++) await writeFile(host.captions[i], plan.captions[i].text, { mode: 0o444, flag: 'wx', encoding: 'utf8' });
       const sandboxed = this.isolation === 'bubblewrap';
-      const inner = sandboxed ? { source: '/in/source.mp4', image: `/in/card.${plan.imageKind || 'png'}`, hero: '/in/hero.png', audio: `/in/voice.${plan.voiceKind || 'wav'}`, font: '/in/font.ttf', captions: plan.captions.map((_, i) => `/in/caption-${i}.txt`), output: '/out/output.mp4' } : { ...host, font: fontReal, output: path.join(outDir, 'output.mp4') };
+      const inner = sandboxed ? { source: '/in/source.mp4', clips: plan.clips ? plan.clips.map((_, i) => `/in/clip-${i}.mp4`) : null, image: `/in/card.${plan.imageKind || 'png'}`, hero: '/in/hero.png', audio: `/in/voice.${plan.voiceKind || 'wav'}`, font: '/in/font.ttf', captions: plan.captions.map((_, i) => `/in/caption-${i}.txt`), output: '/out/output.mp4' } : { ...host, font: fontReal, output: path.join(outDir, 'output.mp4') };
       const ff = [this.ffmpeg, ...buildFfmpegArgs(plan, inner, { fontFile: sandboxed ? '/in/font.ttf' : fontReal })];
       let argv = ff;
-      if (sandboxed) { const inputs = [[host.source, inner.source], [host.font, inner.font]]; if (plan.image) inputs.push([host.image, inner.image]); if (plan.hero) inputs.push([host.hero, inner.hero]); if (plan.voiceover) inputs.push([host.audio, inner.audio]); plan.captions.forEach((_, i) => inputs.push([host.captions[i], inner.captions[i]])); argv = buildSandboxArgs({ inputs, outputDir: outDir, command: ff }); }
+      if (sandboxed) { const inputs = plan.clips ? plan.clips.map((_, i) => [host.clips[i], inner.clips[i]]) : [[host.source, inner.source]]; inputs.push([host.font, inner.font]); if (plan.image) inputs.push([host.image, inner.image]); if (plan.hero) inputs.push([host.hero, inner.hero]); if (plan.voiceover) inputs.push([host.audio, inner.audio]); plan.captions.forEach((_, i) => inputs.push([host.captions[i], inner.captions[i]])); argv = buildSandboxArgs({ inputs, outputDir: outDir, command: ff }); }
       const res = sandboxed ? await sandbox.run({ argv, timeoutMs: this.timeoutMs, limits: { addressSpace: LIMITS.addressSpace, cpuSeconds: LIMITS.cpuSeconds, openFiles: 128, fileSize: LIMITS.outputBytes + MiB } })
         : await runLocal(argv, { timeoutMs: this.timeoutMs, env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } });
       if (res.status === 'unavailable' || res.code === 127 || /bwrap:|prlimit:/.test(res.stderr)) fail('COMPOSITOR_SANDBOX_UNAVAILABLE', 503);
