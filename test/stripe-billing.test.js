@@ -3,6 +3,11 @@ const { describe, it } = require("node:test");
 const request = require("supertest");
 const Stripe = require("stripe");
 const { createApp } = require("../index");
+const { GenerationBillingOrchestrator } = require("../src/generation-billing");
+const { freezeGenerationJob } = require("../src/generation-jobs");
+const { requestSchema: quoteRequestSchema } = require("../src/generation-quotes/service");
+const { MonthlyProviderSpend } = require("../src/provider-spend");
+const { admitProviderDispatch, withProviderJob } = require("../src/provider-spend/dispatch");
 const {
   AuthenticationRequiredError,
   InMemoryAuthorizationRepository,
@@ -108,11 +113,12 @@ function invoice(overrides = {}) {
   };
 }
 
-function setup({ policies, entitlements, config: configOverrides } = {}) {
+function setup({ policies, entitlements, projects, config: configOverrides } = {}) {
   let ledgerId = 1;
   const repository = new InMemoryBillingRepository({
     policies: policies || [policy()],
     entitlements: entitlements || [entitlement()],
+    projects,
     accounts: [{
       account_id: "account_tenant_a",
       tenant_id: "tenant_a",
@@ -126,6 +132,7 @@ function setup({ policies, entitlements, config: configOverrides } = {}) {
   const billingService = new BillingService({ repository, now: () => new Date(NOW) });
   const verifier = new Stripe("sk_test_offline_only", { apiVersion: Stripe.API_VERSION });
   const calls = { customers: [], sessions: [], retrieves: [] };
+  const sessionsByIdempotencyKey = new Map();
   let retrievedSubscription = subscription();
   const stripe = {
     webhooks: verifier.webhooks,
@@ -139,7 +146,16 @@ function setup({ policies, entitlements, config: configOverrides } = {}) {
       sessions: {
         create: async (...args) => {
           calls.sessions.push(args);
-          return { id: "cs_test_launch_001", url: "https://checkout.stripe.test/session" };
+          const key = args[1]?.idempotencyKey;
+          if (!key) throw new Error("Checkout requires an idempotency key");
+          if (!sessionsByIdempotencyKey.has(key)) {
+            const number = String(sessionsByIdempotencyKey.size + 1).padStart(3, "0");
+            sessionsByIdempotencyKey.set(key, {
+              id: `cs_test_launch_${number}`,
+              url: "https://checkout.stripe.test/session",
+            });
+          }
+          return sessionsByIdempotencyKey.get(key);
         },
       },
     },
@@ -819,4 +835,154 @@ describe('secure bridge Stripe checkout contract',()=>{
   }finally{await k.close();}
   const limited=await checkoutBridgeFixture({maxRequests:1});try{assert.equal((await send(limited)).status,201);assert.equal((await send(limited)).status,429);assert.equal(limited.calls.sessions.length,1);}finally{await limited.close();}
  });
+});
+
+
+describe("offline commercial journey", () => {
+  it("connects plan selection and signed payment to one entitlement, grant and debit", async () => {
+    const tenantId = "tenant_a";
+    const projectId = "project_a";
+    const executionClass = "text.standard";
+    const creditCost = 6;
+    const { billingService, calls, repository, service, verifier } = setup({
+      policies: [policy({ execution_costs: { [executionClass]: creditCost } })],
+      entitlements: [],
+      projects: [{ tenant_id: tenantId, project_id: projectId }],
+    });
+    const app = createApp({
+      stripeSubscriptionService: service,
+      ...checkoutAuthorization(),
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    const checkout = () => request(app).post("/billing/stripe/checkout")
+      .set("authorization", "Bearer signed-customer-token-a")
+      .send({ tenant_id: tenantId, plan_code: "standard", request_id: "offline_checkout" });
+    const webhook = (payment, signed = true) => {
+      const payload = JSON.stringify(payment);
+      return request(app).post("/billing/stripe/webhook")
+        .set("content-type", "application/json")
+        .set("stripe-signature", signed ? sign(verifier, payload) : "invalid")
+        .send(payload);
+    };
+
+    const selected = await checkout();
+    const repeated = await checkout();
+    assert.equal(selected.status, 201);
+    assert.equal(repeated.status, 201);
+    assert.equal(selected.body.checkout_session_id, "cs_test_launch_001");
+    assert.equal(repeated.body.checkout_session_id, selected.body.checkout_session_id);
+    assert.equal(calls.customers.length, 1);
+    assert.equal(calls.sessions.length, 2);
+    assert.deepEqual(calls.sessions[0][0].line_items, [{ price: "price_StandardTest", quantity: 1 }]);
+    assert.ok(calls.sessions[0][1].idempotencyKey);
+    assert.equal(calls.sessions[0][1].idempotencyKey, calls.sessions[1][1].idempotencyKey);
+    assert.equal(await repository.getActiveEntitlement(tenantId, NOW), null);
+
+    const paid = event("invoice.paid", invoice({ billing_reason: "subscription_create" }));
+    assert.equal((await webhook(paid, false)).status, 400);
+    assert.equal(repository.listLedger(tenantId).length, 0);
+    assert.equal(await repository.getActiveEntitlement(tenantId, NOW), null);
+
+    const activated = await webhook(paid);
+    assert.equal(activated.status, 200);
+    assert.deepEqual(activated.body, { received: true, handled: true, replay: false });
+    const replayed = await webhook(paid);
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.body.replay, true);
+    const repeatedInvoice = await webhook({ ...paid, id: "evt_offline_duplicate_invoice" });
+    assert.equal(repeatedInvoice.status, 200);
+    const entitlement = await billingService.readActiveEntitlement({ tenantId });
+    assert.equal(entitlement.plan_code, "standard");
+    assert.equal(entitlement.included_monthly_credit_grant, 10);
+    assert.deepEqual(repository.listLedger(tenantId).map((entry) => entry.entry_type), ["monthly_grant"]);
+    assert.equal((await billingService.readBalance({ tenantId })).available_balance, 10);
+
+    // Use the actual quote request contract, then resolve credits by server policy.
+    // Durable quote issue/confirm and SQL transaction behavior remain in the Postgres suite.
+    const quote = quoteRequestSchema.parse({
+      tenant_id: tenantId,
+      project_id: projectId,
+      campaign_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      variant_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      expected_campaign_version: 1,
+      execution_class: executionClass,
+      idempotency_key: "offline_generation",
+    });
+    assert.equal(quoteRequestSchema.safeParse({ ...quote, credit_cost: 1 }).success, false);
+    const price = await billingService.resolveExecutionCreditCost({
+      tenantId: quote.tenant_id, executionClass: quote.execution_class,
+    });
+    assert.equal(price.credit_cost, creditCost);
+    assert.equal(price.policy_id, "policy_standard_v1");
+
+    const makeJob = (jobId, idempotencyKey) => freezeGenerationJob({
+      job_id: jobId,
+      tenant_id: quote.tenant_id,
+      project_id: quote.project_id,
+      execution_class: quote.execution_class,
+      actor_correlation: { kind: "customer", auth_user_id: USER_A },
+      request_correlation_id: idempotencyKey,
+      idempotency_key: idempotencyKey,
+      created_at: NOW,
+      allowed_scopes: ["generation:execute"],
+    });
+    const orchestrator = new GenerationBillingOrchestrator({ billingService });
+    const job = makeJob("cccccccc-cccc-4ccc-8ccc-cccccccccccc", quote.idempotency_key);
+    let syntheticCalls = 0;
+    const execute = (candidate) => orchestrator.execute({
+      job: candidate, expectedExecutionClass: executionClass,
+      operation: async () => { syntheticCalls += 1; return "synthetic content"; },
+    });
+    assert.equal(await execute(job), "synthetic content");
+    assert.equal(await execute(job), "synthetic content");
+    await assert.rejects(execute(makeJob("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "offline_insufficient")), {
+      code: "GENERATION_CREDITS_UNAVAILABLE",
+    });
+    assert.equal(syntheticCalls, 1);
+    assert.equal((await billingService.readBalance({ tenantId })).available_balance, 4);
+    assert.deepEqual(repository.listLedger(tenantId).map((entry) => [entry.entry_type, entry.amount]), [
+      ["monthly_grant", 10], ["reservation", creditCost], ["debit", creditCost],
+    ]);
+
+    // Stub only the transaction/rows so the real approved-estimate, exposure
+    // and dispatch admission code decides whether the callback may start.
+    const operation = "offline.text";
+    const estimateVersion = "offline-v1";
+    const spend = new MonthlyProviderSpend();
+    spend.transaction = (run) => run({
+      async query(sql) {
+        if (sql.includes("from public.provider_spend_policy")) {
+          return { rows: [{
+            enabled: true, currency: "GBP", cap_minor: 10000, customer_limit: 10,
+            version: "offline-policy", source_ref: "fixture", month: "2026-08-01",
+            valid_from: new Date("2026-08-01T00:00:00Z"), valid_until: new Date("2026-09-01T00:00:00Z"),
+            db_now: new Date(NOW),
+            estimates: {
+              [operation]: {
+                version: estimateVersion, source_ref: "fixture", currency: "GBP",
+                upper_bound_minor: 200, valid_until: "2026-09-01T00:00:00Z",
+                authority: { native_currency: "GBP", native_bound_minor: 200, fees_gbp_minor: 0, fx: null },
+              },
+            },
+          }] };
+        }
+        if (sql.includes("where state='breach'") || sql.includes("where month>$1")) return { rowCount: 0 };
+        if (sql.includes("from public.provider_spend_customers")) return { rows: [{ tenant_id: tenantId }] };
+        if (sql.includes("where id=$1 for update")) return { rows: [] };
+        if (sql.includes("sum(bound_minor)")) return { rows: [{ exposure: "9900" }] };
+        assert.fail("Budget denial must occur before a reservation is written");
+      },
+    });
+    const claim = { ...job, brand_id: "brand_a", claim_token: "offline-claim", fence: 1, state: "calling" };
+    await withProviderJob({ spend, job: claim, resolveJob: async () => claim, operations: { [operation]: { estimateVersion } } }, async () => {
+      await assert.rejects(admitProviderDispatch("unpriced", () => syntheticCalls++), {
+        code: "PROVIDER_COST_ESTIMATE_UNAPPROVED",
+      });
+      await assert.rejects(admitProviderDispatch(operation, () => syntheticCalls++), {
+        code: "PROVIDER_SPEND_CAP_EXHAUSTED",
+      });
+    });
+    assert.equal(syntheticCalls, 1);
+  });
 });
