@@ -1,0 +1,36 @@
+{
+  "contract_version": "acc-01-intelligence-read.v1",
+  "implementation": "Existing /customer/intelligence router. Lane E factories remain explicitly disabled unless the integration captain composes them.",
+  "scope_query": ["tenant_id", "project_id", "brand_id"],
+  "authorization": "Customer bearer and membership in the requested workspace scope.",
+  "endpoints": [
+    {
+      "method": "GET",
+      "path": "/customer/intelligence/content-dna",
+      "optional_query": ["revision_id", "limit", "cursor"],
+      "response_version": "content-dna-list.v1",
+      "record_field": "dna",
+      "pagination_field": "next_cursor"
+    },
+    {
+      "method": "GET",
+      "path": "/customer/intelligence/experiments",
+      "optional_query": ["limit", "cursor"],
+      "response_version": "creative-experiment-list.v1",
+      "record_field": "experiments",
+      "pagination_field": "next_cursor",
+      "evidence_policy": "Observational experiment evaluations. No causal claim or server-declared winner."
+    },
+    {
+      "method": "GET",
+      "path": "/customer/intelligence/growth",
+      "optional_query": ["section", "limit", "cursor"],
+      "response_version": "growth-control-centre.v1",
+      "overview_section": "overview",
+      "record_field_for_non_overview": "records",
+      "pagination_field": "next_cursor",
+      "evidence_policy": "Database snapshot. Does not refresh measurements from providers."
+    }
+  ],
+  "unavailable": "503 while the corresponding service is disabled. Do not report empty findings or substitute computed results for server evidence."
+}

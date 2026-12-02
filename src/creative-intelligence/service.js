@@ -55,4 +55,15 @@ class CreativeIntelligenceService{
   await c.query('insert into performance_evidence_snapshots(snapshot_id,tenant_id,project_id,brand_id,payload,snapshot_hash,created_at)values($1,$2,$3,$4,$5,$6,$7)',[snapshot,scope.tenant_id,scope.project_id,scope.brand_id,r.payload,digest(r.payload),this.now()]);await c.query('insert into learning_recommendations(recommendation_id,tenant_id,project_id,brand_id,objective,snapshot_id,payload,evidence_ids,created_at,experiment_evaluation_id)values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',[id,scope.tenant_id,scope.project_id,scope.brand_id,e.payload.objective,snapshot,payload,r.payload.evidence_ids,this.now(),evaluationId]);return {recommendation_id:id,...payload};
  });}
 }
-module.exports={CreativeIntelligenceService,attachDna};
+function createCreativeIntelligenceService(deps = {}) {
+  if (deps.enabled !== true) return null;
+  if (typeof deps.billingRepository?.withTransaction !== 'function' ||
+      typeof deps.socialService?.authorize !== 'function' ||
+      typeof deps.learningService?.validRecommendation !== 'function' ||
+      typeof deps.learningService?.validEvidence !== 'function') {
+    throw new TypeError('CreativeIntelligenceService requires its existing scoped service dependencies');
+  }
+  return new CreativeIntelligenceService(deps);
+}
+
+module.exports={createCreativeIntelligenceService,CreativeIntelligenceService,attachDna};
