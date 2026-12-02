@@ -103,10 +103,11 @@ function buildFfmpegArgs(plan, files, { fontFile }) {
     const out = `s${parts.length}`; parts.push(`[${cur}][hero]overlay=x='${W}*${t3(h.cx)}-w/2':y='${H}*${t3(h.cy)}-h/2+${H}*${t3(rise)}*(1-${prog})':eval=frame:eof_action=pass:enable='between(t,${t3(h.start)},${t3(h.end)})'[${out}]`); cur = out; }
   plan.captions.forEach((c, i) => chain(`drawtext=expansion=none:fontfile=${fontFile}:textfile=${files.captions[i]}:fontsize=${Math.round(H / 24)}:fontcolor=white:borderw=3:bordercolor=black:line_spacing=8:x=(w-text_w)/2:y=h*0.74:enable='between(t,${t3(c.start)},${t3(c.end)})'`));
   if (imageIndex >= 0) { parts.push(`[${imageIndex}:v]scale=${Math.round(W * 0.22)}:-1,format=rgba[card]`); const out = `s${parts.length}`; parts.push(`[${cur}][card]overlay=${CORNERS[plan.corner]}:shortest=1[${out}]`); cur = out; }
-  parts.push(`[${cur}]format=yuv420p[vout]`);
+  // A JPEG card carries full-range (pc) tagging that can leak through the overlay into the output (seen as pix_fmt yuvj420p in hosted CI, refused by verification); normalise to limited range explicitly.
+  if (plan.imageKind === 'jpg') chain('scale=out_range=tv'); parts.push(`[${cur}]format=yuv420p[vout]`);
   args.push('-filter_complex', parts.join(';'), '-map', '[vout]');
   if (audioIndex >= 0) args.push('-map', `${audioIndex}:a:0`, '-c:a', 'aac', '-b:a', '96k', '-ac', '2'); else args.push('-an');
-  args.push('-t', t3(plan.duration), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-movflags', '+faststart', '-map_metadata', '-1', '-f', 'mp4', files.output);
+  args.push('-t', t3(plan.duration), '-c:v', 'libx264', ...(plan.imageKind === 'jpg' ? ['-pix_fmt', 'yuv420p', '-color_range', 'tv'] : []), '-preset', 'veryfast', '-crf', '23', '-movflags', '+faststart', '-map_metadata', '-1', '-f', 'mp4', files.output);
   return args;
 }
 
