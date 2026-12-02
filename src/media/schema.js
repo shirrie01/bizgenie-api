@@ -1,4 +1,5 @@
 const { z } = require("zod");
+const { APPROVED_INTERNAL_PATHS } = require("../reference-studio/referenceGuard");
 
 const identifier = z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const uuid = z.string().uuid();
@@ -30,6 +31,8 @@ const MediaAssetSchema = z.object({
   byte_size: z.number().int().positive().optional(),
   allowed_uses: z.array(z.enum(mediaReferenceRights)).max(mediaReferenceRights.length),
   status: z.enum(["active", "revoked", "deleted"]),
+  // C-4: set only by an approved internal ingest path (see referenceGuard.APPROVED_INTERNAL_PATHS); never from a customer request.
+  internal_release_path: z.enum(APPROVED_INTERNAL_PATHS).optional(),
   created_at: z.string().datetime({ offset: true }),
 }).strict().superRefine((asset, ctx) => {
   if (asset.source_kind === "generated" && (!asset.generation_job_id || !asset.generation_id)) {

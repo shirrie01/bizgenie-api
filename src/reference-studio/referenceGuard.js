@@ -14,6 +14,14 @@ class ReferenceGuardError extends Error {
   constructor(reason) { super('REFERENCE_RELEASE_DENIED'); this.name = 'ReferenceGuardError'; this.code = 'REFERENCE_RELEASE_DENIED'; this.reason = reason; this.status = 404; }
 }
 const nil = (v) => v === undefined || v === null;
+// C-4: the ONE expiry predicate (strict: the exact expiry instant is already expired; an unparseable value or clock fails closed as expired).
+// decideRelease, the intake service (preview/list flag) and the in-memory repository use this; expiredSql() is its SQL twin.
+function isExpired(expiresAt, now) {
+  if (nil(expiresAt)) return false;
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return true;
+  const t = new Date(expiresAt).getTime();
+  return !Number.isFinite(t) || t <= now.getTime();
+}
 // Config flag, read per call (never cached) so an operator change takes effect without a restart. Only the literal string 'true' enables it; every other value (unset, '1', 'TRUE', 'yes') leaves the legacy behaviour.
 const LEGACY_NO_RIGHTS_FIELDS = 'LEGACY_NO_RIGHTS_FIELDS';
 const requireC5FromEnv = (env = process.env) => !!env && env.MEDIA_RELEASE_REQUIRE_C5 === 'true';
@@ -21,6 +29,21 @@ const requireC5FromEnv = (env = process.env) => !!env && env.MEDIA_RELEASE_REQUI
 const DECLARED_FIELDS = Object.freeze(['source_kind', 'rights_basis', 'use_scope', 'consent_ref', 'licence_ref', 'retention_class', 'expires_at']);
 // Rights that let bytes reach a generation provider. They must never sit on a media_assets row whose intake fails the provider-release test.
 const GENERATE_REFERENCE_RIGHTS = Object.freeze(['image.generate.reference', 'video.generate.reference']);
+
+// C-4 (R3 INFO-1): assets with NO customer_media_intakes row. They are releasable to a provider as a *.generate.reference ONLY when
+//  (1) platform generated (source_kind 'generated', which the DB constraint ties to a generation job), or
+//  (2) created by an approved internal path, recorded on the asset as `internal_release_path` (allow-list below; nothing sets it today), or
+//  (3) the requested right is not a generate right (campaign.preview etc. are not provider egress and are unchanged).
+// Anything else, notably a customer 'reference' asset advertising a generate right with no intake row, is denied (fail closed).
+const APPROVED_INTERNAL_PATHS = Object.freeze(['platform_reference_ingest']);
+const NO_INTAKE_ROW = 'NO_INTAKE_ROW';
+function decideNoIntakeRelease({ asset, requiredRight }) {
+  if (!asset || typeof asset !== 'object' || typeof asset.tenant_id !== 'string' || !asset.tenant_id) return { allowed: false, reason: 'ASSET_INVALID' };
+  if (!GENERATE_REFERENCE_RIGHTS.includes(requiredRight)) return { allowed: true, reason: null };
+  if (asset.source_kind === 'generated') return { allowed: true, reason: null };
+  if (asset.source_kind === 'reference' && APPROVED_INTERNAL_PATHS.includes(asset.internal_release_path)) return { allowed: true, reason: null };
+  return { allowed: false, reason: NO_INTAKE_ROW };
+}
 
 // asset: intake row (tenant_id, state, use_scope, rights_basis, people_present, consent_ref, expires_at).
 // destination: { kind, tenant_id } where tenant_id is the tenant that would receive the bytes (providers are released on behalf of the requesting tenant).
@@ -34,7 +57,7 @@ function decideRelease({ asset, destination, now, requireC5 = requireC5FromEnv()
   if (!nil(asset.use_scope) && !USE_SCOPES.has(asset.use_scope)) return deny('USE_SCOPE_UNKNOWN');
   if (!nil(asset.rights_basis) && !RIGHTS_BASES.has(asset.rights_basis)) return deny('RIGHTS_BASIS_UNKNOWN');
   if (asset.state !== 'ready') return deny('ASSET_NOT_READY'); // revoked, deleted, rejected, quarantined and initiated are all unreleasable
-  if (!nil(asset.expires_at)) { const t = new Date(asset.expires_at).getTime(); if (!Number.isFinite(t) || t <= now.getTime()) return deny('ASSET_EXPIRED'); }
+  if (isExpired(asset.expires_at, now)) return deny('ASSET_EXPIRED');
   const referenceOnly = asset.use_scope === 'reference_only' || asset.rights_basis === 'reference_only';
   if (destination.kind === 'generation_provider') {
     if (referenceOnly) return deny('REFERENCE_ONLY');
@@ -68,18 +91,33 @@ function allowedUsesForIntake({ intake, allowedUses, now }) {
   return ok ? [...uses] : uses.filter((u) => !GENERATE_REFERENCE_RIGHTS.includes(u));
 }
 
-// SQL twin of decideRelease(generation_provider) for a LEFT/INNER JOINed customer_media_intakes alias. No intake row (assets created by
-// other paths, e.g. customerReferenceImageService) is not constrained here. to_jsonb(i)->> keeps the statement valid before the C5 columns
+// SQL twin of decideRelease(generation_provider) for a LEFT/INNER JOINed customer_media_intakes alias. C-4: a missing intake row is NOT
+// released by this fragment (fail closed); callers that must accept intake-less assets use releaseSql(), which adds noIntakeReleaseSql(). to_jsonb(i)->> keeps the statement valid before the C5 columns
 // exist (they read as NULL). Allow-lists make unknown enumeration values fail closed. `nowParam` is a $n placeholder bound to the clock.
 function providerReleaseSql(i, nowParam, { requireC5 = requireC5FromEnv() } = {}) {
   const j = `to_jsonb(${i})`;
-  return `(${i}.asset_id is null or (${i}.state = 'ready'
+  return `(${i}.asset_id is not null and (${i}.state = 'ready'
     and coalesce(${j}->>'use_scope', 'brand_asset') = 'brand_asset'
     and coalesce(${j}->>'rights_basis', 'owned') in ('owned', 'licensed')
-    and (${j}->>'expires_at' is null or (${j}->>'expires_at')::timestamptz > ${nowParam}::timestamptz)
+    and not ${expiredSql(`${j}->>'expires_at'`, nowParam)}
     and ((${j}->>'people_present') is distinct from 'true' or ${j}->>'consent_ref' is not null)
     and (${j}->>'people_present' is not null or coalesce(${DECLARED_FIELDS.map((k) => `${j}->>'${k}'`).join(', ')}) is null)${requireC5 === true ? `
     and (${j}->>'people_present' is not null or coalesce(${DECLARED_FIELDS.map((k) => `${j}->>'${k}'`).join(', ')}) is not null)` : ''}))`;
 }
 
-module.exports = { LEGACY_NO_RIGHTS_FIELDS, requireC5FromEnv, GENERATE_REFERENCE_RIGHTS, allowedUsesForIntake, providerReleaseSql, DESTINATIONS, ReferenceGuardError, decideRelease, assertReleasable, partitionReleasable };
+// SQL twin of isExpired for a timestamptz expression (NULL = never expires).
+function expiredSql(expr, nowParam) { return `(${expr} is not null and (${expr})::timestamptz <= ${nowParam}::timestamptz)`; }
+// SQL twin of decideNoIntakeRelease. `a` = media_assets alias, `rightParam` = $n placeholder holding the requested right.
+function noIntakeReleaseSql(a, rightParam) {
+  const rights = GENERATE_REFERENCE_RIGHTS.map((r) => `'${r}'`).join(', '), paths = APPROVED_INTERNAL_PATHS.map((r) => `'${r}'`).join(', ');
+  return `(${a}.source_kind = 'generated' or not (${rightParam}::text = any(array[${rights}])) or to_jsonb(${a})->>'internal_release_path' = any(array[${paths}]))`;
+}
+// Provider-release test for an asset that may or may not have an intake row (LEFT JOIN): intake row -> providerReleaseSql, none -> noIntakeReleaseSql.
+function releaseSql(a, i, nowParam, rightParam, opts) { return `(${providerReleaseSql(i, nowParam, opts)} or (${i}.asset_id is null and ${noIntakeReleaseSql(a, rightParam)}))`; }
+// SQL twin of decideRelease(tenant_member) EXCLUDING expiry: the row is displayable (ready, known enumerations). Expiry is flagged separately via expiredSql.
+function displayableSql(i) {
+  const j = `to_jsonb(${i})`;
+  return `(${i}.asset_id is null or (${i}.state = 'ready' and coalesce(${j}->>'use_scope', 'brand_asset') in ('brand_asset', 'reference_only') and coalesce(${j}->>'rights_basis', 'owned') in ('owned', 'licensed', 'reference_only')))`;
+}
+
+module.exports = { isExpired, expiredSql, decideNoIntakeRelease, noIntakeReleaseSql, releaseSql, displayableSql, APPROVED_INTERNAL_PATHS, NO_INTAKE_ROW, LEGACY_NO_RIGHTS_FIELDS, requireC5FromEnv, GENERATE_REFERENCE_RIGHTS, allowedUsesForIntake, providerReleaseSql, DESTINATIONS, ReferenceGuardError, decideRelease, assertReleasable, partitionReleasable };

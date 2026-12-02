@@ -87,6 +87,64 @@ const A = { kind: 'customer', auth_user_id: '11111111-1111-4111-8111-11111111111
       }
     }
   });
+  // C-4: expiry in preview()/list() and the NO-INTAKE-ROW rule, SQL vs the pure guard, on a real database.
+  it('C-4: no-intake assets: loader SQL and quote rights() agree with decideNoIntakeRelease; a flagged or generated asset is the only release', async () => {
+    const { objectKey, RightsAwareMediaReferenceLoader } = require('../src/media'); const { PostgresMediaAssetRepository } = require('../src/media/repository');
+    const { PostgresGenerationQuoteService } = require('../src/generation-quotes/service'); const { decideNoIntakeRelease } = require('../src/reference-studio/referenceGuard');
+    const NOW = new Date('2026-12-02T12:00:00.000Z'), repo = new PostgresMediaAssetRepository({ pool }), q = new PostgresGenerationQuoteService({ billingRepository: {}, now: () => NOW });
+    const mk = async (flag) => { const id = randomUUID(), key = objectKey({ tenantId: 'tenant_a', projectId: 'project_a', mediaKind: 'image', assetId: id, extension: 'png' });
+      await pool.query("insert into media_assets(asset_id,tenant_id,project_id,brand_id,source_kind,media_kind,storage_bucket,storage_key,mime_type,allowed_uses,status,internal_release_path) values($1,'tenant_a','project_a','brand_a','reference','image','media-bucket',$2,'image/png',array['campaign.preview','image.generate.reference','video.generate.reference'],'active',$3)", [id, key, flag]); return id; };
+    const loader = new RightsAwareMediaReferenceLoader({ repository: repo, storage: { bucket: 'media-bucket', download: async () => Buffer.alloc(1) }, delivery: 'bytes', now: () => NOW });
+    const load = (id, right) => loader.load({ asset_id: id, tenant_id: 'tenant_a', project_id: 'project_a', brand_id: 'brand_a', required_right: right }).then(() => true, (e) => { assert.equal(e.code, 'MEDIA_ASSET_NOT_AVAILABLE'); return false; });
+    for (const flag of [null, 'platform_reference_ingest']) {
+      const id = await mk(flag); const row = (await pool.query('select * from media_assets where asset_id=$1', [id])).rows[0];
+      for (const right of ['image.generate.reference', 'video.generate.reference', 'campaign.preview']) {
+        const expected = decideNoIntakeRelease({ asset: row, requiredRight: right }).allowed; const got = await repo.findAuthorizedReference({ assetId: id, tenantId: 'tenant_a', projectId: 'project_a', brandId: 'brand_a', requiredRight: right, now: NOW });
+        assert.equal(!!got, expected, `${flag} ${right}`);
+      }
+      assert.equal(await load(id, 'image.generate.reference'), flag !== null);
+      // quote rights() inner-joins the intake: no intake row is never quotable, flag or not
+      await assert.rejects(q.rights(pool, { tenant_id: 'tenant_a', project_id: 'project_a', execution_class: 'image.normal', supplied_assets: [{ asset_id: id }] }, 'brand_a'), { code: 'RESOURCE_NOT_AVAILABLE', status: 404 });
+    }
+    await assert.rejects(pool.query("insert into media_assets(asset_id,tenant_id,project_id,brand_id,source_kind,media_kind,storage_bucket,storage_key,mime_type,allowed_uses,status,internal_release_path) values($1,'tenant_a','project_a','brand_a','reference','image','media-bucket',$2,'image/png','{}','active','customer_says_so')", [randomUUID(), 'k/' + randomUUID()]), /media_assets_internal_release_path_chk/);
+    const flagged = await mk('platform_reference_ingest'); await assert.rejects(pool.query("update media_assets set internal_release_path=null where asset_id=$1", [flagged]), /immutable/);
+  });
+  it('C-4: preview()/list(): expiry at the exact instant, SQL repository vs in-memory repository vs decideRelease; intake service flags and denies', async () => {
+    const { objectKey, InMemoryMediaAssetRepository } = require('../src/media'); const { PostgresMediaAssetRepository } = require('../src/media/repository'); const { decideRelease } = require('../src/reference-studio/referenceGuard');
+    const NOW = new Date('2026-12-02T12:00:00.000Z'), at = (ms) => new Date(NOW.getTime() + ms), repo = new PostgresMediaAssetRepository({ pool }), mem = new InMemoryMediaAssetRepository();
+    const cases = [{ rights_basis: 'owned', people_present: false, expires_at: at(1) }, { rights_basis: 'owned', people_present: false, expires_at: at(0) }, { rights_basis: 'owned', people_present: false, expires_at: at(-1) }, {}, { use_scope: 'reference_only', rights_basis: 'reference_only' },
+      { rights_basis: 'reference_only', use_scope: 'reference_only', expires_at: at(0) }, { rights_basis: 'owned', people_present: true, consent_ref: 'C1', expires_at: at(1) }, { rights_basis: 'owned', people_present: false, state: 'revoked-skip' }];
+    const ids = [], bucketScope = { tenant_id: 'tenant_a', project_id: 'project_a', brand_id: 'brand_a' };
+    const memScope = { tenantId: 'tenant_a', projectId: 'project_a', brandId: 'brand_a' };
+    for (const o of cases) {
+      const { state, ...rights } = o; const id = randomUUID(), key = objectKey({ tenantId: 'tenant_a', projectId: 'project_a', mediaKind: 'image', assetId: id, extension: 'png' });
+      const asset = { asset_id: id, tenant_id: 'tenant_a', project_id: 'project_a', brand_id: 'brand_a', source_kind: 'reference', media_kind: 'image', storage_bucket: 'media-bucket', storage_key: key, mime_type: 'image/png', allowed_uses: ['campaign.preview', 'image.generate.reference'], status: 'active', created_at: NOW.toISOString() };
+      await pool.query("insert into media_assets(asset_id,tenant_id,project_id,brand_id,source_kind,media_kind,storage_bucket,storage_key,mime_type,allowed_uses,status) values($1,'tenant_a','project_a','brand_a','reference','image','media-bucket',$2,'image/png',$3,'active')", [id, key, asset.allowed_uses]);
+      await insert({ asset_id: id, storage_key: key, ...rights }); await pool.query("update customer_media_intakes set state='quarantined',generation='1',sha256=$2 where asset_id=$1", [id, 'a'.repeat(64)]); await pool.query("update customer_media_intakes set state='ready' where asset_id=$1", [id]);
+      if (state) { await pool.query("update customer_media_intakes set state='revoked' where asset_id=$1", [id]); await pool.query("update media_assets set status='revoked' where asset_id=$1", [id]); }
+      const stored = (await pool.query('select * from customer_media_intakes where asset_id=$1', [id])).rows[0]; await mem.create(asset); mem.setIntake(id, stored); ids.push({ id, stored, revoked: !!state });
+    }
+    const pgDisplay = new Map((await repo.listReferences({ ...memScope, usage: 'display', now: NOW })).filter((a) => ids.some((x) => x.id === a.asset_id)).map((a) => [a.asset_id, a.expired]));
+    const memDisplay = new Map((await mem.listReferences({ ...memScope, usage: 'display', now: NOW })).map((a) => [a.asset_id, a.expired]));
+    const pgProv = new Set((await repo.listReferences({ ...memScope, usage: 'provider', now: NOW })).filter((a) => ids.some((x) => x.id === a.asset_id)).map((a) => a.asset_id)), memProv = new Set((await mem.listReferences({ ...memScope, usage: 'provider', now: NOW })).map((a) => a.asset_id));
+    for (const { id, stored, revoked } of ids) {
+      const d = decideRelease({ asset: stored, destination: { kind: 'tenant_member', tenant_id: 'tenant_a' }, now: NOW }), shown = revoked ? false : d.allowed || d.reason === 'ASSET_EXPIRED', flagged = shown && d.reason === 'ASSET_EXPIRED';
+      const label = JSON.stringify(stored.expires_at) + ' ' + stored.rights_basis + ' ' + revoked;
+      assert.equal(pgDisplay.has(id), shown, 'pg shows ' + label); assert.equal(memDisplay.has(id), shown, 'mem shows ' + label);
+      if (shown) { assert.equal(pgDisplay.get(id), flagged, 'pg expired flag ' + label); assert.equal(memDisplay.get(id), flagged, 'mem expired flag ' + label); }
+      const prov = !revoked && decideRelease({ asset: stored, destination: { kind: 'generation_provider', tenant_id: 'tenant_a' }, now: NOW }).allowed;
+      assert.equal(pgProv.has(id), prov, 'pg provider ' + label); assert.equal(memProv.has(id), prov, 'mem provider ' + label);
+      const pgPrev = await repo.findForPreview({ assetId: id, tenantId: 'tenant_a', projectId: 'project_a', now: NOW }), memPrev = await mem.findForPreview({ assetId: id, tenantId: 'tenant_a', projectId: 'project_a', now: NOW });
+      assert.equal(!!pgPrev, shown && !flagged, 'pg preview ' + label); assert.equal(!!memPrev, shown && !flagged, 'mem preview ' + label);
+    }
+    // intake service against the real tables: list flags, provider usage hides, preview denies the expired asset
+    const real = new CustomerMediaIntakeService({ billingRepository: new PostgresBillingRepository({ pool }), storage: { bucket: 'b', putImmutableObject: async () => undefined }, enabled: true, now: () => NOW, inspector: { inspect: async () => ({}) }, rightsPolicy: { version: 'synthetic.v1', statement: 'synthetic' } });
+    const listed = new Map((await real.list(A, { ...bucketScope, limit: 100 })).assets.map((a) => [a.asset_id, a])), prov = new Set((await real.list(A, { ...bucketScope, limit: 100 }, { usage: 'provider' })).assets.map((a) => a.asset_id));
+    for (const { id, stored, revoked } of ids) { if (revoked) { assert.ok(!listed.has(id)); continue; }
+      const d = decideRelease({ asset: stored, destination: { kind: 'tenant_member', tenant_id: 'tenant_a' }, now: NOW }); assert.equal(listed.get(id)?.expired === true, d.reason === 'ASSET_EXPIRED', 'service flag');
+      assert.equal(prov.has(id), decideRelease({ asset: stored, destination: { kind: 'generation_provider', tenant_id: 'tenant_a' }, now: NOW }).allowed, 'service provider list');
+      const p = await real.preview(A, id, bucketScope).then(() => true, (e) => { assert.equal(e.code, 'RESOURCE_NOT_AVAILABLE'); assert.equal(e.status, 404); return false; }); assert.equal(p, d.allowed, 'service preview'); }
+  });
   it('C-2: the predicate is valid and fails closed on a database where the C5 columns do not exist (pre-migration shape)', async () => {
     const { providerReleaseSql } = require('../src/reference-studio/referenceGuard');
     const r = await pool.query(`select ${providerReleaseSql('i', '$1')} ok from (select 'x'::text asset_id, 'ready'::text state) i`, [new Date()]); assert.equal(r.rows[0].ok, true);
