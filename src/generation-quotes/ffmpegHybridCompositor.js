@@ -11,6 +11,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { QuoteError } = require('./service');
+const sandbox = require('../media/hardenedSandbox'); // contract C1: the one hardening helper (argv, run, immutable copy, regular-file read)
 
 const MiB = 1024 * 1024;
 const LIMITS = Object.freeze({ sourceBytes: 64 * MiB, audioBytes: 5 * MiB, imageBytes: 5 * MiB, outputBytes: 16 * MiB, timeoutMs: 90000, shots: 6, captions: 12, captionLine: 45, captionLines: 2, minShot: 0.5, maxDuration: 60, cpuSeconds: 120, addressSpace: 3072 * MiB });
@@ -89,13 +90,11 @@ function buildFfmpegArgs(plan, files, { fontFile }) {
 
 // Pure and exported for tests: the bubblewrap wrapper (no network, no user namespaces inside, read-only inputs, a single writable output directory).
 function buildSandboxArgs({ inputs, outputDir, command }) {
-  const a = ['/usr/bin/bwrap', '--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--ro-bind', '/etc/alternatives', '/etc/alternatives', '--proc', '/proc', '--dev', '/dev', '--size', String(4 * MiB), '--tmpfs', '/tmp', '--dir', '/in', '--dir', '/out'];
-  for (const [host, inner] of inputs) a.push('--ro-bind', host, inner);
-  a.push('--bind', outputDir, '/out', '--chdir', '/out', '--clearenv', '--setenv', 'LANG', 'C', '--setenv', 'LC_ALL', 'C', '--', ...command);
-  return a;
+  return sandbox.buildArgs({ dirs: ['/in', '/out'], binds: inputs.map(([host, inner]) => ({ host, inner })), writable: [{ host: outputDir, inner: '/out' }], tmpfsBytes: 4 * MiB, chdir: '/out', command });
 }
 
-function run(argv, { timeoutMs, env }) {
+// Production runs go through sandbox.run (C1). This runner exists ONLY for isolation 'local', which the constructor allows solely with allowUnsandboxedForTests (disposable tests).
+function runLocal(argv, { timeoutMs, env }) {
   return new Promise((resolve) => {
     let child, stderr = '', stopped = false; const prl = ['/usr/bin/prlimit', `--as=${LIMITS.addressSpace}`, `--cpu=${LIMITS.cpuSeconds}`, '--nofile=128', `--fsize=${LIMITS.outputBytes + MiB}`, '--core=0', '--'];
     try { child = spawn(prl[0], [...prl.slice(1), ...argv], { shell: false, stdio: ['ignore', 'ignore', 'pipe'], env }); } catch { return resolve({ code: 127, stderr: 'spawn' }); }
@@ -110,32 +109,32 @@ function run(argv, { timeoutMs, env }) {
 // namespace denial, tool failure, timeout, kill or unparsable output FAILS CLOSED. There is no unsandboxed probe in bubblewrap mode.
 const PROBE_LIMITS = Object.freeze({ addressSpace: 1024 * MiB, cpuSeconds: 10, openFiles: 64, fileSize: 1 * MiB, stdoutBytes: 262144, timeoutMs: 15000, tmpfsBytes: 1 * MiB });
 const PROBE_ARGS = ['-v', 'error', '-max_alloc', '16777216', '-threads', '1', '-protocol_whitelist', 'file', '-format_whitelist', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0', '-print_format', 'json', '-show_format', '-show_streams'];
-function buildProbeSandboxArgs({ bwrap = '/usr/bin/bwrap', file, ffprobe = '/usr/bin/ffprobe' }) { // exported for tests: NO writable bind, one read-only input, hardened namespaces, cleared environment
-  return [bwrap, '--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534',
-    '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--ro-bind', '/etc/alternatives', '/etc/alternatives', '--proc', '/proc', '--dev', '/dev', '--size', String(PROBE_LIMITS.tmpfsBytes), '--tmpfs', '/tmp',
-    '--dir', '/in', '--ro-bind', file, '/in/verify.mp4', '--chdir', '/in', '--clearenv', '--setenv', 'LANG', 'C', '--setenv', 'LC_ALL', 'C', '--', ffprobe, ...PROBE_ARGS, '/in/verify.mp4'];
+function buildProbeSandboxArgs({ bwrap = '/usr/bin/bwrap', file, ffprobe = '/usr/bin/ffprobe' }) {
+  return sandbox.buildArgs({ bwrap, dirs: ['/in'], binds: [{ host: file, inner: '/in/verify.mp4' }], tmpfsBytes: PROBE_LIMITS.tmpfsBytes, chdir: '/in', command: [ffprobe, ...PROBE_ARGS, '/in/verify.mp4'] });
 }
 const prlimitProbeArgs = () => [`--as=${PROBE_LIMITS.addressSpace}`, `--cpu=${PROBE_LIMITS.cpuSeconds}`, `--nofile=${PROBE_LIMITS.openFiles}`, `--fsize=${PROBE_LIMITS.fileSize}`, '--core=0', '--'];
-// An immutable private copy: a fresh 0700 directory, an exclusive-create 0444 file, bounded size, verified as a regular single-link file afterwards.
-async function writeImmutableCopy(parentDir, bytes, maxBytes) {
-  if (!Buffer.isBuffer(bytes) || bytes.length < 1 || bytes.length > maxBytes) fail('COMPOSITION_OUTPUT_INVALID');
-  const { mkdir } = require('node:fs/promises'); const d = path.join(parentDir, 'verify'); const f = path.join(d, 'verify.mp4'); let st;
-  try { await mkdir(d, { mode: 0o700 }); await writeFile(f, bytes, { mode: 0o444, flag: 'wx' }); st = await lstat(f); } catch { fail('COMPOSITION_OUTPUT_INVALID'); }
-  if (!st.isFile() || st.nlink !== 1 || st.size !== bytes.length) fail('COMPOSITION_OUTPUT_INVALID'); return f;
-}
+// Thin wrappers over the C1 helper that keep this module's error codes.
+const asOutputInvalid = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { if (e instanceof sandbox.HardenedSandboxError) fail('COMPOSITION_OUTPUT_INVALID'); throw e; } };
+const writeImmutableCopy = asOutputInvalid((parentDir, bytes, maxBytes) => sandbox.writeImmutableCopy(parentDir, bytes, maxBytes));
 // Resolves { ok, info } | { unavailable } | { invalid }. Never throws, never falls back to a host ffprobe when isolation is bubblewrap.
 function probeHardened({ file, ffprobe = '/usr/bin/ffprobe', bwrap = '/usr/bin/bwrap', prlimit = '/usr/bin/prlimit', isolation = 'bubblewrap', timeoutMs = PROBE_LIMITS.timeoutMs }) {
+  if (isolation === 'bubblewrap') {
+    return sandbox.run({ argv: buildProbeSandboxArgs({ bwrap, file, ffprobe }), bwrap, prlimit, timeoutMs, stdoutCap: PROBE_LIMITS.stdoutBytes, expectJson: true, limits: { addressSpace: PROBE_LIMITS.addressSpace, cpuSeconds: PROBE_LIMITS.cpuSeconds, openFiles: PROBE_LIMITS.openFiles, fileSize: PROBE_LIMITS.fileSize } })
+      .then((r) => (r.status === 'ok' ? { ok: true, info: r.json } : r.status === 'unavailable' ? { unavailable: true } : { invalid: true }), () => ({ unavailable: true }));
+  }
+  return probeLocalForTests({ file, ffprobe, prlimit, timeoutMs });
+}
+// isolation 'local' (disposable tests only; the constructor refuses it without allowUnsandboxedForTests).
+function probeLocalForTests({ file, ffprobe, prlimit, timeoutMs }) {
   return new Promise((resolve) => {
-    const inner = isolation === 'bubblewrap' ? buildProbeSandboxArgs({ bwrap, file, ffprobe }) : [ffprobe, ...PROBE_ARGS, file];
-    let child, out = '', err = '', stopped = null, bytes = 0; const stop = (why) => { stopped ||= why; try { child.kill('SIGKILL'); } catch { /* already gone */ } };
-    try { child = spawn(prlimit, [...prlimitProbeArgs(), ...inner], { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } }); } catch { resolve({ unavailable: true }); return; }
+    let child, out = '', stopped = null, bytes = 0; const stop = (why) => { stopped ||= why; try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+    try { child = spawn(prlimit, [...prlimitProbeArgs(), ffprobe, ...PROBE_ARGS, file], { shell: false, stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } }); } catch { resolve({ unavailable: true }); return; }
     const timer = setTimeout(() => stop('timeout'), timeoutMs);
     child.stdout.on('data', (d) => { bytes += d.length; if (bytes > PROBE_LIMITS.stdoutBytes) stop('output'); else out += d; });
-    child.stderr.on('data', (d) => { if (err.length < 2048) err += String(d).slice(0, 2048 - err.length); });
     child.on('error', () => { stopped ||= 'spawn'; });
     child.on('close', (code, sig) => {
       clearTimeout(timer);
-      if (stopped === 'spawn' || code === 127 || (isolation === 'bubblewrap' && /(?:bwrap:|prlimit:)/.test(err))) return resolve({ unavailable: true });
+      if (stopped === 'spawn' || code === 127) return resolve({ unavailable: true });
       if (stopped || sig || code !== 0) return resolve({ invalid: true });
       try { const info = JSON.parse(out); resolve(info && typeof info === 'object' && !Array.isArray(info) ? { ok: true, info } : { invalid: true }); } catch { resolve({ invalid: true }); }
     });
@@ -144,11 +143,7 @@ function probeHardened({ file, ffprobe = '/usr/bin/ffprobe', bwrap = '/usr/bin/b
 
 // Output hardening (BG-CREATIVE-ACTIVATION-01 corrective): the sandboxed process writes into a bound directory, so the host must never follow a link or accept a special file there.
 // Reads only a regular, single-link file opened with O_NOFOLLOW, re-checked by descriptor, and never more than the limit.
-async function readRegularOutput(file, maxBytes) {
-  const before = await lstat(file).catch(() => null); if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size < 1 || before.size > maxBytes) fail('COMPOSITION_OUTPUT_INVALID');
-  let fh; try { fh = await open(file, FS.O_RDONLY | FS.O_NOFOLLOW); } catch { fail('COMPOSITION_OUTPUT_INVALID'); }
-  try { const st = await fh.stat(); if (!st.isFile() || st.nlink !== 1 || st.size !== before.size || st.ino !== before.ino || st.dev !== before.dev) fail('COMPOSITION_OUTPUT_INVALID'); const buf = Buffer.alloc(st.size); const { bytesRead } = await fh.read(buf, 0, st.size, 0); if (bytesRead !== st.size) fail('COMPOSITION_OUTPUT_INVALID'); return buf; } finally { await fh.close(); }
-}
+const readRegularOutput = asOutputInvalid((file, maxBytes) => sandbox.readRegularFile(file, maxBytes));
 // Pure: the probed output must be exactly what was requested and nothing else (no extra data/subtitle/attachment streams, MP4 container, H.264 yuv420p at the quoted size and duration).
 function verifyOutputProbe(info, plan) {
   const streams = info && Array.isArray(info.streams) ? info.streams : []; const v = streams.filter((x) => x.codec_type === 'video'); const a = streams.filter((x) => x.codec_type === 'audio'); const [W, H] = SIZES[plan.ratio]; const dur = Number(info && info.format && info.format.duration);
@@ -184,8 +179,9 @@ class FfmpegHybridCompositor {
       const ff = [this.ffmpeg, ...buildFfmpegArgs(plan, inner, { fontFile: sandboxed ? '/in/font.ttf' : fontReal })];
       let argv = ff;
       if (sandboxed) { const inputs = [[host.source, inner.source], [host.font, inner.font]]; if (plan.image) inputs.push([host.image, inner.image]); if (plan.hero) inputs.push([host.hero, inner.hero]); if (plan.voiceover) inputs.push([host.audio, inner.audio]); plan.captions.forEach((_, i) => inputs.push([host.captions[i], inner.captions[i]])); argv = buildSandboxArgs({ inputs, outputDir: outDir, command: ff }); }
-      const res = await run(argv, { timeoutMs: this.timeoutMs, env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } });
-      if (res.code === 127 || /bwrap:|prlimit:/.test(res.stderr)) fail('COMPOSITOR_SANDBOX_UNAVAILABLE', 503);
+      const res = sandboxed ? await sandbox.run({ argv, timeoutMs: this.timeoutMs, limits: { addressSpace: LIMITS.addressSpace, cpuSeconds: LIMITS.cpuSeconds, openFiles: 128, fileSize: LIMITS.outputBytes + MiB } })
+        : await runLocal(argv, { timeoutMs: this.timeoutMs, env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } });
+      if (res.status === 'unavailable' || res.code === 127 || /bwrap:|prlimit:/.test(res.stderr)) fail('COMPOSITOR_SANDBOX_UNAVAILABLE', 503);
       if (res.code !== 0) fail('COMPOSITION_FAILED');
       const output = await readRegularOutput(path.join(outDir, 'output.mp4'), LIMITS.outputBytes);
       if (output.length < 1024 || !isMp4(output)) fail('COMPOSITION_OUTPUT_INVALID');

@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 
 const { limits, prlimitArgs } = require("./inspectionLimits");
+const { buildArgs } = require("./hardenedSandbox"); // contract C1: argument list only (golden-tested byte-identical); this runner keeps its own result classification
 const result = (status, reason) => Object.freeze({ status, reason });
 
 function createVideoDecodeCheck({ executable = "/usr/bin/ffmpeg", timeoutMs = limits.decode.timeoutMs, isolation = "local" } = {}) {
@@ -28,9 +29,7 @@ function createVideoDecodeCheck({ executable = "/usr/bin/ffmpeg", timeoutMs = li
       const input = isolation === "bubblewrap" ? "/input/asset.mp4" : file;
       const ffArgs = ["-nostdin", "-v", "error", "-xerror", "-max_alloc", String(limits.decode.maxAlloc), "-threads", "1", "-protocol_whitelist", limits.common.allowedProtocols, "-format_whitelist", limits.common.allowedFormats, "-enable_drefs", "0", "-use_absolute_path", "0", "-c:v", "h264", "-i", input, "-map", "0:v:0", "-f", "null", "-"];
       const inner = isolation === "bubblewrap"
-        ? ["/usr/bin/bwrap", "--unshare-all", "--unshare-net", "--unshare-user", "--disable-userns", "--assert-userns-disabled", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--uid", "65534", "--gid", "65534",
-          "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64", "--ro-bind", "/etc/alternatives", "/etc/alternatives", "--proc", "/proc", "--dev", "/dev", "--size", String(limits.common.sandboxTmpfsBytes), "--tmpfs", "/tmp", "--dir", "/input",
-          "--ro-bind", file, input, "--chdir", "/input", "--clearenv", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C", "--", executable, ...ffArgs]
+        ? buildArgs({ dirs: ["/input"], binds: [{ host: file, inner: input }], tmpfsBytes: limits.common.sandboxTmpfsBytes, chdir: "/input", command: [executable, ...ffArgs] })
         : [executable, ...ffArgs];
       const outcome = await new Promise((resolve) => {
         let child, stderr = "", stopped;

@@ -7,6 +7,7 @@ const path = require("node:path");
 const toolchain = require("../../runtime/video-inspection-toolchain.v1.json");
 const candidate = require("../../docs/media/contracts/instagram-feed-video-preview.v1.proposed.json");
 const { limits, prlimitArgs } = require("./inspectionLimits");
+const { buildArgs } = require("./hardenedSandbox"); // contract C1: argument list only (golden-tested byte-identical); this runner keeps its own result classification
 const MAX_BYTES = limits.input.maxBytes;
 const MAX_OUTPUT = limits.probe.maxOutputBytes;
 const measuredResults = new WeakSet();
@@ -96,11 +97,7 @@ function createVideoInspector({ executable = "/usr/bin/ffprobe", timeoutMs = lim
             "-protocol_whitelist", "file", "-format_whitelist", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
             "-probesize", String(MAX_BYTES), "-analyzeduration", "5000000", "-i", inputPath,
             "-show_program_version", "-show_format", "-show_streams", "-of", "json"];
-          const command = isolation === "bubblewrap" ? ["/usr/bin/bwrap", "--unshare-all", "--unshare-net", "--unshare-user", "--disable-userns", "--assert-userns-disabled", "--die-with-parent", "--new-session",
-            "--cap-drop", "ALL", "--uid", "65534", "--gid", "65534", "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
-            "--ro-bind", "/lib64", "/lib64", "--ro-bind", "/etc/alternatives", "/etc/alternatives", "--proc", "/proc", "--dev", "/dev", "--size", String(limits.common.sandboxTmpfsBytes), "--tmpfs", "/tmp", "--dir", "/input",
-            "--ro-bind", filename, inputPath, "--chdir", "/input", "--clearenv", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C",
-            "--", executable, ...probeArgs] : [executable, ...probeArgs];
+          const command = isolation === "bubblewrap" ? buildArgs({ dirs: ["/input"], binds: [{ host: filename, inner: inputPath }], tmpfsBytes: limits.common.sandboxTmpfsBytes, chdir: "/input", command: [executable, ...probeArgs] }) : [executable, ...probeArgs];
           child = spawn("/usr/bin/prlimit", [...prlimitArgs("probe"), "--", ...command],
             { shell: false, cwd: directory, env: { LANG: "C", LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"] });
           // Read at most a small diagnostic prefix only to distinguish sandbox setup failure; never expose it.
