@@ -11,7 +11,7 @@ const d = (a, dest = provider, now = NOW) => decideRelease({ asset: a, destinati
 test('reference_only (by scope OR by rights basis) is never released to a generation provider, in any combination', () => {
   for (const use_scope of [undefined, null, 'brand_asset', 'reference_only']) for (const rights_basis of [undefined, null, 'owned', 'licensed', 'reference_only']) {
     const ref = use_scope === 'reference_only' || rights_basis === 'reference_only';
-    const r = d(asset({ use_scope, rights_basis }));
+    const r = d(asset({ use_scope, rights_basis, people_present: false }));
     assert.equal(r.allowed, !ref, JSON.stringify({ use_scope, rights_basis })); if (ref) assert.equal(r.reason, 'REFERENCE_ONLY');
   }
 });
@@ -32,7 +32,10 @@ test('expiry: past or unparsable expires_at denies; future allows; exactly now d
   assert.equal(d(asset({ expires_at: '2026-12-02T11:59:59Z' })).reason, 'ASSET_EXPIRED');
   assert.equal(d(asset({ expires_at: NOW })).reason, 'ASSET_EXPIRED');
   assert.equal(d(asset({ expires_at: 'garbage' })).reason, 'ASSET_EXPIRED');
-  assert.equal(d(asset({ expires_at: '2027-01-01T00:00:00Z' })).allowed, true);
+  assert.equal(d(asset({ expires_at: '2027-01-01T00:00:00Z', people_present: false })).allowed, true);
+  // boundary: one millisecond before expiry is releasable, the exact instant and one ms after are not
+  const at = (ms) => d(asset({ expires_at: new Date(NOW.getTime() + ms), people_present: false }));
+  assert.equal(at(1).allowed, true); assert.equal(at(0).reason, 'ASSET_EXPIRED'); assert.equal(at(-1).reason, 'ASSET_EXPIRED');
 });
 test('people present without consent_ref is denied to a provider; with consent it passes', () => {
   assert.equal(d(asset({ people_present: true })).reason, 'CONSENT_MISSING'); assert.equal(d(asset({ people_present: true, consent_ref: 'C-1' })).allowed, true);
@@ -54,3 +57,19 @@ test('partitionReleasable never lets a denied asset through and reports ids with
   assert.deepEqual(partitionReleasable({ assets: 'nope', destination: provider, now: NOW }), { allowed: [], denied: [] });
 });
 test('the guard is pure: it does not mutate its input', () => { const a = Object.freeze(asset({ use_scope: 'reference_only' })); assert.doesNotThrow(() => d(a)); });
+
+test('M-C2: declaring any rights fact without people_present is undeclared and denied to a provider; legacy and declared rows are unaffected', () => {
+  for (const patch of [{ rights_basis: 'owned' }, { use_scope: 'brand_asset' }, { source_kind: 'upload' }, { retention_class: 'campaign' }, { expires_at: '2027-01-01T00:00:00Z' }, { licence_ref: 'L-1' }]) assert.equal(d(asset(patch)).reason, 'PEOPLE_UNDECLARED', JSON.stringify(patch));
+  assert.equal(d(asset({ rights_basis: 'owned', people_present: false })).allowed, true);
+  assert.equal(d(asset({ rights_basis: 'owned', people_present: null })).reason, 'PEOPLE_UNDECLARED');
+  assert.equal(d(asset({ rights_basis: 'owned' }), { kind: 'analysis', tenant_id: 'tenant_a' }).allowed, true);
+  assert.equal(d(asset()).allowed, true);
+});
+test('allowedUsesForIntake withholds only *.generate.reference when the intake is not provider-releasable', () => {
+  const { allowedUsesForIntake } = require('../src/reference-studio/referenceGuard');
+  const uses = ['campaign.preview', 'image.generate.reference', 'video.generate.reference'];
+  const f = (intake) => allowedUsesForIntake({ intake: { tenant_id: 'tenant_a', ...intake }, allowedUses: uses, now: NOW });
+  for (const i of [{ use_scope: 'reference_only' }, { rights_basis: 'reference_only' }, { expires_at: new Date(NOW.getTime()) }, { people_present: true }, { rights_basis: 'owned' }, { use_scope: 'zzz' }]) assert.deepEqual(f(i), ['campaign.preview'], JSON.stringify(i));
+  assert.deepEqual(f({}), uses); assert.deepEqual(f({ rights_basis: 'owned', people_present: false }), uses); assert.deepEqual(f({ people_present: true, consent_ref: 'C-1' }), uses);
+  assert.deepEqual(allowedUsesForIntake({ intake: { tenant_id: 't', use_scope: 'reference_only' }, allowedUses: undefined, now: NOW }), ['campaign.preview']);
+});

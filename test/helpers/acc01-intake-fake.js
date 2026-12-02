@@ -6,7 +6,7 @@ const actor = { kind: 'customer', auth_user_id: '11111111-1111-4111-8111-1111111
 const scope = { tenant_id: 'tenant_a', project_id: 'project_a', brand_id: 'brand_a' };
 
 function harness({ row = null } = {}) {
-  const log = { inserts: [] }; let stored = row;
+  const log = { inserts: [], assets: [] }; let stored = row;
   const client = {
     async query(sql, params = []) {
       if (sql.includes('from pg_class')) return { rows: params[0].map((relname) => ({ relname, relkind: 'r', relrowsecurity: true, exposed: false })), rowCount: params[0].length };
@@ -22,6 +22,8 @@ function harness({ row = null } = {}) {
         const r = {}; cols.forEach((c, i) => { r[c] = params[Number(ph[i].slice(1)) - 1]; });
         r.state = 'initiated'; stored = r; return { rows: [r], rowCount: 1 };
       }
+      if (sql.startsWith('insert into media_assets')) { log.assets.push(params); return { rows: [], rowCount: 1 }; }
+      if (sql.startsWith('update customer_media_intakes set state=$2,inspection')) { stored = { ...stored, state: params[1], inspection: params[2] }; return { rows: [stored], rowCount: 1 }; }
       if (sql.startsWith('insert into customer_media_intake_audit')) return { rows: [], rowCount: 1 };
       if (sql.includes('from customer_media_intakes where asset_id=$1')) return stored ? { rows: [stored], rowCount: 1 } : { rows: [], rowCount: 0 };
       if (sql.includes('select media_kind from media_assets')) return { rows: [{ media_kind: 'image' }], rowCount: 1 };

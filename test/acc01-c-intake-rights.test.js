@@ -36,7 +36,7 @@ test('default: a reference_only rights basis without use_scope derives use_scope
 
 test('idempotency intent hash is unchanged for legacy requests and differs when a C5 field is added', async () => {
   const { digest } = require('../src/generation-quotes/service');
-  const h1 = harness(); await svc(h1).initiate(actor, base); const h2 = harness(); await svc(h2).initiate(actor, { ...base, source_kind: 'upload' });
+  const h1 = harness(); await svc(h1).initiate(actor, base); const h2 = harness(); await svc(h2).initiate(actor, { ...base, source_kind: 'upload', people_present: false });
   assert.equal(h1.log.inserts[0].params[13], digest(base)); assert.notEqual(h2.log.inserts[0].params[13], h1.log.inserts[0].params[13]);
 });
 
@@ -59,17 +59,21 @@ const matrix = [
   ['consent_ref with spaces/injection', { people_present: true, consent_ref: "x'; drop table" }],
   ['consent_ref too long', { people_present: true, consent_ref: 'a'.repeat(201) }],
   ['unknown extra field', { stray: 1 }],
+  ['M-C2: rights_basis owned without people_present', { rights_basis: 'owned' }],
+  ['M-C2: licensed with licence_ref but no people_present', { rights_basis: 'licensed', licence_ref: 'L-1' }],
+  ['M-C2: brand_asset scope without people_present', { use_scope: 'brand_asset' }],
+  ['M-C2: source_kind alone without people_present', { source_kind: 'upload' }],
 ];
 for (const [name, patch] of matrix) test('validation matrix rejects: ' + name, async () => {
   const h = harness(); await assert.rejects(svc(h).initiate(actor, { ...base, ...patch }), (e) => e.code === 'VALIDATION_ERROR' && e.status === 400); assert.equal(h.log.inserts.length, 0);
 });
 
 const accepted = [
-  ['every source kind x basis', { source_kind: 'licensed_dataset', rights_basis: 'owned' }],
+  ['every source kind x basis', { source_kind: 'licensed_dataset', rights_basis: 'owned', people_present: false }],
   ['consented people', { people_present: true, consent_ref: 'consent:2026/12-01#a' }],
   ['people absent needs no consent', { people_present: false }],
-  ['reference only short retention', { rights_basis: 'reference_only', use_scope: 'reference_only', retention_class: 'short' }],
-  ['owned brand asset', { rights_basis: 'owned', use_scope: 'brand_asset', retention_class: 'brand' }],
+  ['reference only short retention (people_present moot: never provider-released)', { rights_basis: 'reference_only', use_scope: 'reference_only', retention_class: 'short' }],
+  ['owned brand asset', { rights_basis: 'owned', use_scope: 'brand_asset', retention_class: 'brand', people_present: false }],
 ];
 for (const [name, patch] of accepted) test('validation matrix accepts: ' + name, async () => { const h = harness(); await svc(h).initiate(actor, { ...base, ...patch }); assert.equal(h.log.inserts.length, 1); });
 
@@ -77,7 +81,7 @@ test('loader (C5): reference_only, expired, consent-less and non-ready assets ar
   const right = { requiredRight: 'image.generate.reference' };
   const denied = [{ use_scope: 'reference_only' }, { rights_basis: 'reference_only' }, { expires_at: new Date('2026-12-02T11:00:00Z') }, { people_present: true, consent_ref: null }, { state: 'revoked' }, { state: 'deleted' }];
   for (const patch of denied) { const h = harness({ row: readyRow(patch) }); await assert.rejects(svc(h).referenceForGeneration(actor, readyRow().asset_id, scope, right), (e) => e.code === 'RESOURCE_NOT_AVAILABLE', JSON.stringify(patch)); }
-  for (const patch of [{}, { use_scope: 'brand_asset', rights_basis: 'owned' }, { people_present: true, consent_ref: 'C-1', expires_at: new Date('2027-01-01T00:00:00Z') }]) {
+  for (const patch of [{}, { use_scope: 'brand_asset', rights_basis: 'owned', people_present: false }, { people_present: true, consent_ref: 'C-1', expires_at: new Date('2027-01-01T00:00:00Z') }]) {
     const h = harness({ row: readyRow(patch) }); const r = await svc(h).referenceForGeneration(actor, readyRow().asset_id, scope, right); assert.deepEqual(r.bytes, png);
   }
 });

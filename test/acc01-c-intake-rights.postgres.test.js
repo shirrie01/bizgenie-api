@@ -50,8 +50,33 @@ const A = { kind: 'customer', auth_user_id: '11111111-1111-4111-8111-11111111111
   it('cross-tenant: another tenant cannot initiate into, or read, tenant A scope; stored C5 fields round-trip for the owner', async () => {
     const out = await svc.initiate(A, { ...scopeA, filename: 'a.png', content_type: 'image/png', bytes: 10, rights_confirmed: true, idempotency_key: 'k1', rights_basis: 'reference_only' });
     assert.equal(out.use_scope, 'reference_only');
-    await assert.rejects(svc.initiate(B, { ...scopeA, filename: 'a.png', content_type: 'image/png', bytes: 10, rights_confirmed: true, idempotency_key: 'k2', rights_basis: 'owned' }), { code: 'RESOURCE_NOT_AVAILABLE' });
+    await assert.rejects(svc.initiate(B, { ...scopeA, filename: 'a.png', content_type: 'image/png', bytes: 10, rights_confirmed: true, idempotency_key: 'k2', rights_basis: 'owned', people_present: false }), { code: 'RESOURCE_NOT_AVAILABLE' });
     await assert.rejects(svc.get(B, out.asset_id, scopeA), { code: 'RESOURCE_NOT_AVAILABLE' });
     assert.equal((await svc.get(A, out.asset_id, scopeA)).rights_basis, 'reference_only');
+  });
+
+  // Lane C-2 (M-C1): the SQL predicate used by findAuthorizedReference and quote-time rights() must agree with decideRelease on a real database.
+  it('C-2: loader SQL and quote rights() agree with decideRelease for every rights combination, at the expiry boundary', async () => {
+    const { objectKey, RightsAwareMediaReferenceLoader } = require('../src/media'); const { PostgresMediaAssetRepository } = require('../src/media/repository');
+    const { PostgresGenerationQuoteService } = require('../src/generation-quotes/service'); const { decideRelease } = require('../src/reference-studio/referenceGuard');
+    const NOW = new Date('2026-12-02T12:00:00.000Z'), at = (ms) => new Date(NOW.getTime() + ms);
+    const cases = [{}, { rights_basis: 'owned', people_present: false }, { rights_basis: 'licensed', licence_ref: 'L1', people_present: false }, { use_scope: 'reference_only' }, { rights_basis: 'reference_only', use_scope: 'reference_only', people_present: false },
+      { rights_basis: 'owned', people_present: true, consent_ref: 'C1' }, { rights_basis: 'owned' }, { source_kind: 'upload' }, { retention_class: 'campaign' },
+      { rights_basis: 'owned', people_present: false, expires_at: at(1) }, { rights_basis: 'owned', people_present: false, expires_at: at(0) }, { rights_basis: 'owned', people_present: false, expires_at: at(-1) }];
+    const repo = new PostgresMediaAssetRepository({ pool }), q = new PostgresGenerationQuoteService({ billingRepository: {}, now: () => NOW });
+    for (const o of cases) {
+      const id = randomUUID(), key = objectKey({ tenantId: 'tenant_a', projectId: 'project_a', mediaKind: 'image', assetId: id, extension: 'png' });
+      // the media_assets row deliberately still advertises both generate rights (defence-in-depth case)
+      await pool.query("insert into media_assets(asset_id,tenant_id,project_id,brand_id,source_kind,media_kind,storage_bucket,storage_key,mime_type,allowed_uses,status) values($1,'tenant_a','project_a','brand_a','reference','image','media-bucket',$2,'image/png',array['campaign.preview','image.generate.reference'],'active')", [id, key]);
+      const r = await insert({ asset_id: id, storage_key: key, ...o }); await pool.query("update customer_media_intakes set state='quarantined',generation='1',sha256=$2 where asset_id=$1", [id, 'a'.repeat(64)]); await pool.query("update customer_media_intakes set state='ready' where asset_id=$1", [id]);
+      const stored = (await pool.query('select * from customer_media_intakes where asset_id=$1', [id])).rows[0], expected = decideRelease({ asset: stored, destination: { kind: 'generation_provider', tenant_id: 'tenant_a' }, now: NOW }).allowed;
+      const loaded = await new RightsAwareMediaReferenceLoader({ repository: repo, storage: { bucket: 'media-bucket', download: async () => Buffer.alloc(1) }, delivery: 'bytes', now: () => NOW }).load({ asset_id: id, tenant_id: 'tenant_a', project_id: 'project_a', brand_id: 'brand_a', required_right: 'image.generate.reference' }).then(() => true, (e) => { assert.equal(e.code, 'MEDIA_ASSET_NOT_AVAILABLE'); return false; });
+      const quoted = await q.rights(pool, { tenant_id: 'tenant_a', project_id: 'project_a', execution_class: 'image.normal', supplied_assets: [{ asset_id: id }] }, 'brand_a').then(() => true, (e) => { assert.equal(e.code, 'RESOURCE_NOT_AVAILABLE'); assert.equal(e.status, 404); return false; });
+      assert.equal(loaded, expected, 'loader ' + JSON.stringify(o)); assert.equal(quoted, expected, 'quote ' + JSON.stringify(o));
+    }
+  });
+  it('C-2: the predicate is valid and fails closed on a database where the C5 columns do not exist (pre-migration shape)', async () => {
+    const { providerReleaseSql } = require('../src/reference-studio/referenceGuard');
+    const r = await pool.query(`select ${providerReleaseSql('i', '$1')} ok from (select 'x'::text asset_id, 'ready'::text state) i`, [new Date()]); assert.equal(r.rows[0].ok, true);
   });
 });

@@ -1,4 +1,5 @@
 const { MediaAssetUnavailableError, MediaConfigurationError, MediaPersistenceError } = require("./errors");
+const { decideRelease, providerReleaseSql } = require("../reference-studio/referenceGuard");
 const { MediaAssetSchema } = require("./schema");
 
 function copy(value) {
@@ -40,9 +41,14 @@ class InMemoryMediaAssetRepository extends MediaAssetRepository {
     return copy(asset);
   }
 
-  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image" }) {
+  // Optional C5 intake facts for the in-memory double (asset_id -> customer_media_intakes row). Production reads the table in SQL.
+  setIntake(assetId, intake) { (this.intakes ||= new Map()).set(assetId, { ...intake }); }
+
+  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image", now = new Date() }) {
     const asset = await this.findOwned({ assetId, tenantId, projectId });
     if (!asset || asset.media_kind !== mediaKind || !asset.allowed_uses.includes(requiredRight)) return null;
+    const intake = this.intakes?.get(assetId);
+    if (intake && !decideRelease({ asset: intake, destination: { kind: "generation_provider", tenant_id: tenantId }, now }).allowed) return null;
     if (asset.source_kind === "reference" && (!brandId || asset.brand_id !== brandId)) return null;
     return asset;
   }
@@ -139,14 +145,18 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
     }
   }
 
-  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image" }) {
+  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image", now = new Date() }) {
     try {
+      // C5 (M-C1): defence in depth. Even if allowed_uses still advertises a generate right, an intake that is reference-only, expired,
+      // consent-less or not ready is never released. Denial is indistinguishable from "not found" (null -> MediaAssetUnavailableError).
       const result = await this.pool.query(
-        `SELECT * FROM public.media_assets
-          WHERE asset_id = $1 AND tenant_id = $2 AND project_id = $3
-            AND media_kind = $4 AND status = 'active' AND $5 = ANY(allowed_uses)
-            AND (source_kind = 'generated' OR (source_kind = 'reference' AND brand_id = $6))`,
-        [assetId, tenantId, projectId, mediaKind, requiredRight, brandId || null]
+        `SELECT a.* FROM public.media_assets a
+          LEFT JOIN public.customer_media_intakes i ON i.asset_id = a.asset_id AND i.tenant_id = a.tenant_id
+          WHERE a.asset_id = $1 AND a.tenant_id = $2 AND a.project_id = $3
+            AND a.media_kind = $4 AND a.status = 'active' AND $5 = ANY(a.allowed_uses)
+            AND (a.source_kind = 'generated' OR (a.source_kind = 'reference' AND a.brand_id = $6))
+            AND ${providerReleaseSql("i", "$7")}`,
+        [assetId, tenantId, projectId, mediaKind, requiredRight, brandId || null, now]
       );
       return result.rows[0] ? this.toAsset(result.rows[0]) : null;
     } catch (_error) {

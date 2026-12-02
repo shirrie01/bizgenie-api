@@ -116,7 +116,8 @@ function runPass(argv, { spawn, timeoutMs }) {
     child.on('error', () => { clearTimeout(timer); resolve({ status: 'unavailable' }); });
     child.on('close', (code, sig) => {
       clearTimeout(timer);
-      if (code === 127 || /(?:bwrap:|prlimit:)/.test(stderr)) return resolve({ status: 'unavailable' });
+      // Anchored like hardenedSandbox SETUP_FAILURE: only a nonzero exit whose whole stderr is a single bwrap/prlimit setup line is 'unavailable'; a hostile input cannot force it by printing the words.
+      if (code === 127 || (code !== 0 && /^(?:bwrap|prlimit): [^\n]{0,300}\n?$/.test(stderr))) return resolve({ status: 'unavailable' });
       if (stopped || sig || code !== 0) return resolve({ status: 'invalid' });
       resolve({ status: 'ok' });
     });
