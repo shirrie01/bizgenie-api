@@ -1,0 +1,26 @@
+'use strict';
+// C3 server-owned policy configuration. Version and digest come from the server environment, NEVER from a customer-editable row or a request body.
+// The policy content itself is supplied by the server (deploy-time code/config) and is accepted only if it validates AND its canonical digest equals the pinned digest.
+const { validatePolicy, policyDigest } = require('./creativeAcceptance');
+const REF = /^[A-Za-z0-9_.:-]{1,120}$/; const HEX = /^[0-9a-f]{64}$/;
+class QualityConfigError extends Error { constructor(code) { super(code); this.name = 'QualityConfigError'; this.code = code; } }
+// Only the exact string 'true' enables; anything else (unset, 'TRUE', '1', 'yes') is off.
+const flagEnabled = (env) => !!env && env.CREATIVE_QUALITY_GATE_ENABLED === 'true';
+// Blocking authority is the Canon Amendment B reference; absent or malformed means advisory only.
+const blockingReference = (env) => (env && typeof env.CREATIVE_QUALITY_BLOCKING_AUTHORISED === 'string' && REF.test(env.CREATIVE_QUALITY_BLOCKING_AUTHORISED) ? env.CREATIVE_QUALITY_BLOCKING_AUTHORISED : null);
+function loadQualityConfig(env = process.env) {
+  const enabled = flagEnabled(env);
+  const version = env && typeof env.CREATIVE_QUALITY_POLICY_VERSION === 'string' ? env.CREATIVE_QUALITY_POLICY_VERSION : null;
+  const sha256 = env && typeof env.CREATIVE_QUALITY_POLICY_SHA256 === 'string' ? env.CREATIVE_QUALITY_POLICY_SHA256 : null;
+  const trusted = version && REF.test(version) && sha256 && HEX.test(sha256) ? { version, policy_sha256: sha256 } : null;
+  return { enabled, blocking_authorisation_ref: blockingReference(env), trusted };
+}
+// Throws QualityConfigError unless the server-held policy is valid and matches the pinned version and digest. Returns the trusted pin.
+function resolveTrustedPolicy(config, policy) {
+  if (!config || !config.trusted) throw new QualityConfigError('QUALITY_POLICY_PIN_MISSING');
+  if (validatePolicy(policy).length) throw new QualityConfigError('QUALITY_POLICY_INVALID');
+  if (String(policy.version) !== config.trusted.version) throw new QualityConfigError('QUALITY_POLICY_VERSION_MISMATCH');
+  if (policyDigest(policy) !== config.trusted.policy_sha256) throw new QualityConfigError('QUALITY_POLICY_DIGEST_MISMATCH');
+  return { version: config.trusted.version, policy_sha256: config.trusted.policy_sha256 };
+}
+module.exports = { QualityConfigError, loadQualityConfig, resolveTrustedPolicy };

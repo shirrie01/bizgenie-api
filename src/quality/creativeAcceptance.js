@@ -14,6 +14,10 @@ const CORE = Object.freeze(['brand_fidelity', 'product_accuracy', 'approved_clai
 const EVALUATORS = Object.freeze(['deterministic', 'model', 'human']);
 const HUMAN_ONLY = Object.freeze(['brand_fidelity', 'product_accuracy', 'commercial_creative_quality', 'originality', 'commercial_effectiveness']); // judgement criteria: a model alone is never sufficient
 const CEILING = Object.freeze(Object.fromEntries(CRITERIA.map((c) => [c, HUMAN_ONLY.includes(c) ? ['human'] : ['deterministic', 'human']])));
+// C3 evaluator identity: a legacy bare kind string is still accepted unless requireEvaluatorIdentity is set; the object form is bound into the evidence digest, so identity cannot be swapped after the fact.
+const IDENTITY_KEYS = Object.freeze({ human: ['kind', 'id', 'role'], model: ['kind', 'id', 'model_id'], deterministic: ['kind', 'id', 'checker_version'] });
+const evaluatorKind = (v) => (typeof v === 'string' ? v : v && typeof v === 'object' && !Array.isArray(v) ? v.kind : undefined);
+const validEvaluatorIdentity = (v) => !!v && typeof v === 'object' && !Array.isArray(v) && EVALUATORS.includes(v.kind) && Object.keys(v).length === IDENTITY_KEYS[v.kind].length && IDENTITY_KEYS[v.kind].every((k) => Object.hasOwn(v, k) && id(v[k]));
 const MAX_SCORE = 10, REGENERATION_ATTEMPT_CEILING = 3;
 const canonical = (v) => (Array.isArray(v) ? `[${v.map(canonical).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}` : JSON.stringify(v));
 const sha = (v) => createHash('sha256').update(canonical(v)).digest('hex');
@@ -33,17 +37,17 @@ const evidenceDigest = (c, e, fp) => sha({ c, v: e.verdict, s: e.score ?? null, 
 function ineligible(reason, extra = {}) { return { eligible: false, requires_customer_review: true, hard_fails: [], unverified: [], passed: [], reasons: [reason], aggregate_informational_only: null, subject_fingerprint: null, policy_version: null, record_sha256: null, ...extra }; }
 function evaluate(input) {
   try {
-    const { subject, evidence, policy, trusted } = input && typeof input === 'object' ? input : {};
+    const { subject, evidence, policy, trusted, requireEvaluatorIdentity } = input && typeof input === 'object' ? input : {};
     const fp = subjectFingerprint(subject); const problems = validatePolicy(policy); if (problems.length) return ineligible('POLICY_INVALID', { subject_fingerprint: fp, policy_problems: problems });
     if (!exact(trusted, ['version', 'policy_sha256']) || String(trusted.version) !== String(policy.version) || trusted.policy_sha256 !== policyDigest(policy)) return ineligible('POLICY_NOT_TRUSTED', { subject_fingerprint: fp });
     const reasons = [], hardFails = [], unverified = [], passed = [];
     for (const c of CRITERIA) { const pol = policy.criteria[c]; const e = evidence && evidence[c]; const bad = (r) => { (CORE.includes(c) ? hardFails : unverified).push(c); reasons.push(`${r}:${c}`); };
       if (!e || typeof e !== 'object') { unverified.push(c); reasons.push(`EVIDENCE_MISSING:${c}`); continue; }
       if (e.subject_fingerprint !== fp) { bad('STALE_OR_MISBOUND_EVIDENCE'); continue; }
-      if (!EVALUATORS.includes(e.evaluator) || !pol.allowed_evaluators.includes(e.evaluator) || !id(e.basis_ref)) { bad('EVALUATOR_NOT_ALLOWED'); continue; }
+      const kind = evaluatorKind(e.evaluator); if (!EVALUATORS.includes(kind) || !pol.allowed_evaluators.includes(kind) || !id(e.basis_ref) || (typeof e.evaluator !== 'string' && !validEvaluatorIdentity(e.evaluator)) || (requireEvaluatorIdentity === true && typeof e.evaluator === 'string')) { bad('EVALUATOR_NOT_ALLOWED'); continue; }
       if (e.evidence_digest !== evidenceDigest(c, e, fp)) { bad('EVIDENCE_INTEGRITY'); continue; }
       if (e.verdict === 'fail') { (CORE.includes(c) ? hardFails : unverified).push(c); reasons.push(`CRITERION_FAILED:${c}`); continue; }
-      if (e.verdict === 'not_applicable') { if (CORE.includes(c) || e.evaluator !== 'human') { bad('NOT_APPLICABLE_REFUSED'); continue; } passed.push(c); continue; }
+      if (e.verdict === 'not_applicable') { if (CORE.includes(c) || kind !== 'human') { bad('NOT_APPLICABLE_REFUSED'); continue; } passed.push(c); continue; }
       if (e.verdict !== 'pass') { unverified.push(c); reasons.push(`VERDICT_INVALID:${c}`); continue; }
       if (!score(e.score)) { bad('SCORE_INVALID'); continue; } if (e.score < pol.min_score) { bad('BELOW_THRESHOLD'); continue; } passed.push(c); }
     const scored = passed.filter((c) => evidence[c].verdict === 'pass').map((c) => evidence[c].score); const aggregate = scored.length ? Math.round((scored.reduce((a, b) => a + b, 0) / scored.length) * 100) / 100 : null;
@@ -59,4 +63,4 @@ function authoriseRegeneration({ customer_consent_ref, credits_available, credit
   if (!id(idempotency_key) || !Array.isArray(used_idempotency_keys) || used_idempotency_keys.includes(idempotency_key)) r.push('IDEMPOTENCY_KEY_REQUIRED_AND_NEW'); if (!(pos(max_attempts) && max_attempts <= REGENERATION_ATTEMPT_CEILING && non(attempts_so_far) && attempts_so_far < max_attempts)) r.push('ATTEMPT_LIMIT_REACHED');
   return { allowed: r.length === 0, reasons: r };
 }
-module.exports = { KINDS, CRITERIA, CORE, EVALUATORS, CEILING, MAX_SCORE, REGENERATION_ATTEMPT_CEILING, subjectFingerprint, policyTemplate, validatePolicy, policyDigest, evidenceDigest, evaluate, isPublicationEligible, authoriseRegeneration };
+module.exports = { canonical, sha, evaluatorKind, validEvaluatorIdentity, KINDS, CRITERIA, CORE, EVALUATORS, CEILING, MAX_SCORE, REGENERATION_ATTEMPT_CEILING, subjectFingerprint, policyTemplate, validatePolicy, policyDigest, evidenceDigest, evaluate, isPublicationEligible, authoriseRegeneration };
