@@ -1,0 +1,61 @@
+# Lane C: Intake, Reference Studio, fingerprint (BG-ACCELERATION-01)
+
+Branch `acc01-c-intake`, cut from `integration/acc-01` at `c8c10675`. Source only. Nothing here is wired, merged, deployed or migrated. Everything is default-off or additive. This document is the implementer's record; it is not an independent review.
+
+## Deliverables
+
+| Area | Files |
+|---|---|
+| C5 intake extension | `src/media-intake/rightsExtension.js` (new), `src/media-intake/service.js` (edited), `supabase/migrations/20261205090000_extend_customer_media_intakes.sql` (DRAFT) |
+| Release guard | `src/reference-studio/referenceGuard.js` |
+| Schemas | `src/reference-studio/schemas.js` (`creative-fingerprint.v1`, `continuity-manifest.v1`) |
+| Tier-1 extraction | `src/reference-studio/fingerprintT1.js`, `src/reference-studio/sandboxPort.js` |
+| Retention / deletion / takedown | `src/reference-studio/retentionPolicy.js` |
+| Tests | `test/acc01-c-*.test.js`, `test/helpers/acc01-intake-fake.js` |
+
+### 1. C5 intake extension
+- Optional input fields `source_kind`, `rights_basis`, `use_scope`, `people_present`, `consent_ref`, `licence_ref`, `retention_class`, `expires_at`. `rights_confirmed: true` is still required.
+- Coherence rules (rejected with `VALIDATION_ERROR` 400): `people_present: true` needs `consent_ref`; `rights_basis: licensed` needs `licence_ref`; `rights_basis: reference_only` cannot have `use_scope: brand_asset`; reference-only material cannot use retention class `brand`; `expires_at` must be an ISO datetime strictly in the future.
+- Default: `rights_basis: reference_only` without `use_scope` stores `use_scope: reference_only`.
+- Back-compatibility: with no C5 field the INSERT statement, parameters, idempotency hash and response are byte-for-byte what they were. New columns appear in the INSERT only when supplied, so code can ship before the migration is applied for requests that omit them. Response fields appear only when stored.
+- Loader enforcement (C5): `referenceForGeneration` (and therefore `referenceForComposition`) now calls the release guard before reading any bytes. A `reference_only`, expired, consent-less or non-ready asset returns `RESOURCE_NOT_AVAILABLE` 404 (same code as every other denial; no oracle).
+- Migration: eight nullable columns, check constraints mirroring the rules, no default, no data rewrite, RLS and grants untouched. The existing `guard_intake()` trigger compares every column except the lifecycle ones, so the recorded rights facts are immutable after insert. Rollback note is in the file (no down migration).
+
+### 2. Release guard
+`decideRelease / assertReleasable / partitionReleasable`: pure, fail closed. Destinations `generation_provider`, `analysis`, `tenant_member`, `other_tenant`. Denies on: any other-tenant destination; `reference_only` by scope OR rights basis to a provider; non-`ready` state (revoked, deleted, rejected, quarantined, initiated); expiry; people without consent to a provider; unknown enumerations, destinations, clock. Same-tenant `analysis` of reference-only assets is allowed (that is the point of reference-only intake).
+
+### 3. Schemas
+Strict zod schemas plus a recursive key screen refusing face, voice, biometric, embedding, transcript, lyrics, media, image, frame, thumbnail, bytes, base64, url, path, likeness names at any depth. Every feature carries `method`, `extractor_version`, `confidence` (deterministic and human-confirmed are 1; model estimates are below 1). The only free text is one quoted fragment of at most 160 characters. Manifest: contiguous scenes, constraints inherited only from earlier scenes, fictional characters only, at most three rights-checked product references per scene.
+
+### 4. Tier-1 fingerprint
+Pure parsers (ffprobe JSON, scene-cut metadata, 16x16 RGB sample strip for palette/luma, ebur128 loudness) tested on canned outputs captured from a synthetic lavfi clip. Execution: `writeImmutableCopy` then `probeHardened` then three ffmpeg passes (scenes, palette strip, loudness) under `buildSandboxArgs` + `prlimit`, outputs read through `readRegularOutput`. Failure codes: `FINGERPRINT_SANDBOX_UNAVAILABLE` (503), `FINGERPRINT_INPUT_INVALID`, `FINGERPRINT_INPUT_TOO_LONG` (422). `maxBytes` and `maxDurationSeconds` are required configuration (the reference-video cap is UNRESOLVED; no default). The scene threshold 0.3, 1 fps sampling and 4-level palette are recorded in `extractor.parameters`.
+
+### 5. Retention policy
+`createRetentionPolicy(config)` throws `RETENTION_POLICY_UNRESOLVED` for any missing value (class bases and durations, fingerprint rule, takedown response time). `expiryFor`, `isExpired`, `planDeletionCascade` (ordered: revoke, mark, delete bytes, derived objects, scene clips, manifests, fingerprints per rule, evidence last) and `createTakedownRequest` are pure. Test values are synthetic and are not proposals.
+
+## Tests added
+`acc01-c-intake-rights` (29: validation matrix, defaults, back-compat, loader), `acc01-c-reference-guard` (11), `acc01-c-intake-migration-source` (2), `acc01-c-reference-schemas` (9), `acc01-c-fingerprint-t1` (16, one skipped), `acc01-c-retention-policy` (5), `acc01-c-intake-rights.postgres` (5, gated).
+
+## Skipped tests (stated plainly)
+- `acc01-c-intake-rights.postgres.test.js`: skipped without `TEST_DATABASE_URL`. **Not executed by lane C.** It was written blind against the migration chain and may need small fixes on first run.
+- Real-sandbox fingerprint test: skipped where `/usr/bin/bwrap` is unusable. The sprint sandbox has no bubblewrap, so the sandboxed tool path (bind modes, prlimit, uid mapping with `/out`) has **not** been run. I did run the exact ffmpeg argument lists unsandboxed once, by hand, to confirm they parse and produce the canned formats; that is not evidence for the sandbox.
+
+## Deficiencies and open items
+- Sandbox path unverified end to end (above). `probeHardened` only accepts MP4/mov input (forced `-format_whitelist mov`), which matches intake today (video/mp4 only). Images have no Tier-1 extractor.
+- Fingerprint persistence (`creative_fingerprints` table), the Tier-2 model estimator, the keyframe similarity guard (threshold unapproved) and a takedown endpoint are not built. Fingerprints are returned as objects, not stored.
+- Palette luma uses stored (non-linear) RGB with Rec.709 weights; "contrast" is twice the luma standard deviation, clamped. These are descriptive, not perceptual calibrations.
+- Scene detection is the ffmpeg `scene` score at a fixed threshold; hard cuts only, dissolves may be missed. Counts above 2000 scenes are rejected.
+- `people_present` and consent are attestations only; nothing verifies them. The guard blocks provider release without a `consent_ref`, but does not validate the reference.
+- Licence expiry of `licence_ref` is not modelled beyond `expires_at`.
+- The loader guard covers `referenceForGeneration`/`referenceForComposition`. The generic preview route (`preview`) still serves same-tenant reference-only assets to their own tenant (intentional; it is not a provider or cross-tenant release). Any other path that reads `media_assets` directly (for example in quotes/worker code) must call the guard.
+- `retention_class` and `expires_at` are recorded but nothing yet enforces expiry (no sweeper); `physical_deletion` still reports `pending_retention_policy`.
+- Reference-video size cap, retention values, takedown response time and fingerprint-retention rule remain UNRESOLVED founder decisions.
+
+## Wiring notes for the integration captain (shared files; not edited here)
+1. **Sandbox port swap**: when Lane A lands `src/media/hardenedSandbox.js` (C1), change only `src/reference-studio/sandboxPort.js` to re-export `buildArgs`-compatible equivalents. The T1 module calls `buildSandboxArgs({ inputs, outputDir, command })`, `probeHardened({ file })`, `writeImmutableCopy(dir, bytes, max)`, `readRegularOutput(file, max)`. If the C1 names differ, adapt inside the port, not the extractor.
+2. **Generation path**: `src/generation-quotes/service.js` (reference bindings) and `jobs/worker` obtain reference bytes through `CustomerMediaIntakeService.referenceForGeneration`, which is now guarded. Where any shared code resolves reference assets another way (direct `media_assets` read, `supplied_assets`), call `assertReleasable({ asset, destination: { kind: 'generation_provider', tenant_id }, now })` from `src/reference-studio/referenceGuard.js` before bytes or signed URLs reach a provider adapter. Quote creation should also reject a `reference_only` asset in `supplied_assets` early with the same 404.
+3. **Cross-tenant**: use `destination.kind = 'other_tenant'` (always denied) for any benchmark, dedup, shared-embedding or cross-customer feature.
+4. **Migration order**: `20261205090000` must sort after `20261026130000_create_customer_media_intakes.sql`. It has no dependency on other lanes' drafts.
+5. **Composition factory (C7)**: none exported yet. A `createReferenceStudioService(deps)` returning null when `REFERENCE_STUDIO_ENABLED` is off is the next step; it would take `{ intakeService, storage, retentionConfig, fingerprintConfig }`. No flag is read anywhere today.
+6. **Retention config** must come from server-owned configuration and be validated with `createRetentionPolicy` at boot; startup should fail closed (feature off) while any value is unresolved.
+7. Request-schema docs for `POST /customer/assets/uploads` (new optional fields) belong under `docs/contracts/acc-01/` (C8) if the captain wants them published.
