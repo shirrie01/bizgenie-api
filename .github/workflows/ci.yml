@@ -171,6 +171,7 @@ jobs:
             i=$((i+1)); echo "::group::profile $i: ${opts:-<docker default>}"
             docker run --rm $opts "$DOCKER_IMAGE" sh -c 'bwrap --unshare-all --unshare-net --unshare-user --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp true; echo "bwrap exit $?"' 2>&1
             docker run --rm $opts "$DOCKER_IMAGE" node scripts/staging/toolchain-selftest.js; echo "self-test (hardened) exit $?"
+            docker run --rm $opts "$DOCKER_IMAGE" node scripts/staging/sandbox-capability-probe.js 2>&1
             echo "::endgroup::"
           done
           exit 0
