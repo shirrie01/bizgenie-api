@@ -105,11 +105,40 @@ function run(argv, { timeoutMs, env }) {
     child.on('close', (code) => { clearTimeout(timer); resolve({ code: stopped ? 124 : code, stderr }); });
   });
 }
-function probe(executable, file, timeoutMs = 15000) {
+// Output verification (BG-CREATIVE-ACTIVATION-01 corrective, Codex acceptance): the produced file is probed by a SEPARATE hardened sandbox against an IMMUTABLE, BOUNDED, PRIVATE COPY.
+// No writable host mount exists in this sandbox (the only bind is the copy, read-only; /tmp is a tiny tmpfs), the process runs under prlimit, must exit 0, its output is capped, and any
+// namespace denial, tool failure, timeout, kill or unparsable output FAILS CLOSED. There is no unsandboxed probe in bubblewrap mode.
+const PROBE_LIMITS = Object.freeze({ addressSpace: 1024 * MiB, cpuSeconds: 10, openFiles: 64, fileSize: 1 * MiB, stdoutBytes: 262144, timeoutMs: 15000, tmpfsBytes: 1 * MiB });
+const PROBE_ARGS = ['-v', 'error', '-max_alloc', '16777216', '-threads', '1', '-protocol_whitelist', 'file', '-format_whitelist', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0', '-print_format', 'json', '-show_format', '-show_streams'];
+function buildProbeSandboxArgs({ bwrap = '/usr/bin/bwrap', file, ffprobe = '/usr/bin/ffprobe' }) { // exported for tests: NO writable bind, one read-only input, hardened namespaces, cleared environment
+  return [bwrap, '--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534',
+    '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--ro-bind', '/etc/alternatives', '/etc/alternatives', '--proc', '/proc', '--dev', '/dev', '--size', String(PROBE_LIMITS.tmpfsBytes), '--tmpfs', '/tmp',
+    '--dir', '/in', '--ro-bind', file, '/in/verify.mp4', '--chdir', '/in', '--clearenv', '--setenv', 'LANG', 'C', '--setenv', 'LC_ALL', 'C', '--', ffprobe, ...PROBE_ARGS, '/in/verify.mp4'];
+}
+const prlimitProbeArgs = () => [`--as=${PROBE_LIMITS.addressSpace}`, `--cpu=${PROBE_LIMITS.cpuSeconds}`, `--nofile=${PROBE_LIMITS.openFiles}`, `--fsize=${PROBE_LIMITS.fileSize}`, '--core=0', '--'];
+// An immutable private copy: a fresh 0700 directory, an exclusive-create 0444 file, bounded size, verified as a regular single-link file afterwards.
+async function writeImmutableCopy(parentDir, bytes, maxBytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 1 || bytes.length > maxBytes) fail('COMPOSITION_OUTPUT_INVALID');
+  const { mkdir } = require('node:fs/promises'); const d = path.join(parentDir, 'verify'); const f = path.join(d, 'verify.mp4'); let st;
+  try { await mkdir(d, { mode: 0o700 }); await writeFile(f, bytes, { mode: 0o444, flag: 'wx' }); st = await lstat(f); } catch { fail('COMPOSITION_OUTPUT_INVALID'); }
+  if (!st.isFile() || st.nlink !== 1 || st.size !== bytes.length) fail('COMPOSITION_OUTPUT_INVALID'); return f;
+}
+// Resolves { ok, info } | { unavailable } | { invalid }. Never throws, never falls back to a host ffprobe when isolation is bubblewrap.
+function probeHardened({ file, ffprobe = '/usr/bin/ffprobe', bwrap = '/usr/bin/bwrap', prlimit = '/usr/bin/prlimit', isolation = 'bubblewrap', timeoutMs = PROBE_LIMITS.timeoutMs }) {
   return new Promise((resolve) => {
-    const c = spawn(executable, ['-v', 'error', '-protocol_whitelist', 'file', '-print_format', 'json', '-show_format', '-show_streams', file], { shell: false, stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
-    let out = ''; const timer = setTimeout(() => c.kill('SIGKILL'), timeoutMs); c.stdout.on('data', (d) => { if (out.length < 262144) out += d; });
-    c.on('error', () => { clearTimeout(timer); resolve(null); }); c.on('close', () => { clearTimeout(timer); try { resolve(JSON.parse(out)); } catch { resolve(null); } });
+    const inner = isolation === 'bubblewrap' ? buildProbeSandboxArgs({ bwrap, file, ffprobe }) : [ffprobe, ...PROBE_ARGS, file];
+    let child, out = '', err = '', stopped = null, bytes = 0; const stop = (why) => { stopped ||= why; try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+    try { child = spawn(prlimit, [...prlimitProbeArgs(), ...inner], { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } }); } catch { resolve({ unavailable: true }); return; }
+    const timer = setTimeout(() => stop('timeout'), timeoutMs);
+    child.stdout.on('data', (d) => { bytes += d.length; if (bytes > PROBE_LIMITS.stdoutBytes) stop('output'); else out += d; });
+    child.stderr.on('data', (d) => { if (err.length < 2048) err += String(d).slice(0, 2048 - err.length); });
+    child.on('error', () => { stopped ||= 'spawn'; });
+    child.on('close', (code, sig) => {
+      clearTimeout(timer);
+      if (stopped === 'spawn' || code === 127 || (isolation === 'bubblewrap' && /(?:bwrap:|prlimit:)/.test(err))) return resolve({ unavailable: true });
+      if (stopped || sig || code !== 0) return resolve({ invalid: true });
+      try { const info = JSON.parse(out); resolve(info && typeof info === 'object' && !Array.isArray(info) ? { ok: true, info } : { invalid: true }); } catch { resolve({ invalid: true }); }
+    });
   });
 }
 
@@ -130,12 +159,13 @@ const FONT_ROOTS = Object.freeze(['/usr/share/fonts/', '/usr/local/share/fonts/'
 
 class FfmpegHybridCompositor {
   // isolation 'bubblewrap' is the only production mode. 'local' exists solely for disposable tests and needs allowUnsandboxedForTests: true.
-  constructor({ fontFile, fontRoots = FONT_ROOTS, isolation = 'bubblewrap', allowUnsandboxedForTests = false, allowVoiceover = false, textPolicy = null, ffmpeg = '/usr/bin/ffmpeg', ffprobe = '/usr/bin/ffprobe', timeoutMs = LIMITS.timeoutMs, maxConcurrent = 2 } = {}) {
+  constructor({ fontFile, fontRoots = FONT_ROOTS, bwrap = '/usr/bin/bwrap', prlimit = '/usr/bin/prlimit', isolation = 'bubblewrap', allowUnsandboxedForTests = false, allowVoiceover = false, textPolicy = null, ffmpeg = '/usr/bin/ffmpeg', ffprobe = '/usr/bin/ffprobe', timeoutMs = LIMITS.timeoutMs, maxConcurrent = 2 } = {}) {
     if (typeof fontFile !== 'string' || !/^\/[A-Za-z0-9/_.-]+\.(?:ttf|otf)$/.test(fontFile)) throw new TypeError('COMPOSITOR_FONT_REQUIRED');
     if (!['bubblewrap', 'local'].includes(isolation) || (isolation === 'local' && allowUnsandboxedForTests !== true)) throw new TypeError('COMPOSITOR_SANDBOX_REQUIRED');
     if (textPolicy !== null && typeof textPolicy !== 'function') throw new TypeError('COMPOSITOR_TEXT_POLICY_INVALID');
     if (!Array.isArray(fontRoots) || fontRoots.some((r) => typeof r !== 'string' || !/^\/[A-Za-z0-9/_.-]+\/$/.test(r))) throw new TypeError('COMPOSITOR_FONT_ROOTS_INVALID');
-    Object.assign(this, { id: 'ffmpeg.hybrid.h264.v1', fontFile, fontRoots, isolation, allowVoiceover: allowVoiceover === true, textPolicy, ffmpeg, ffprobe, timeoutMs, maxConcurrent, active: 0 });
+    if (![bwrap, prlimit].every((x) => typeof x === 'string' && /^\/[A-Za-z0-9/_.-]+$/.test(x))) throw new TypeError('COMPOSITOR_TOOL_PATH_INVALID');
+    Object.assign(this, { id: 'ffmpeg.hybrid.h264.v1', fontFile, fontRoots, bwrap, prlimit, isolation, allowVoiceover: allowVoiceover === true, textPolicy, ffmpeg, ffprobe, timeoutMs, maxConcurrent, active: 0 });
   }
   async compose({ source, storyboard, profile }) {
     if (!isMp4(source) || source.length > LIMITS.sourceBytes) fail('COMPOSITION_SOURCE_INVALID');
@@ -159,10 +189,11 @@ class FfmpegHybridCompositor {
       if (res.code !== 0) fail('COMPOSITION_FAILED');
       const output = await readRegularOutput(path.join(outDir, 'output.mp4'), LIMITS.outputBytes);
       if (output.length < 1024 || !isMp4(output)) fail('COMPOSITION_OUTPUT_INVALID');
-      const outPath = path.join(dir, 'verify.mp4'); await writeFile(outPath, output, { mode: 0o444, flag: 'wx' }); const info = await probe(this.ffprobe, outPath);
-      if (!verifyOutputProbe(info, plan)) fail('COMPOSITION_OUTPUT_INVALID');
+      const copy = await writeImmutableCopy(dir, output, LIMITS.outputBytes);
+      const pr = await probeHardened({ file: copy, ffprobe: this.ffprobe, bwrap: this.bwrap, prlimit: this.prlimit, isolation: this.isolation });
+      if (pr.unavailable) fail('COMPOSITOR_SANDBOX_UNAVAILABLE', 503); if (!pr.ok || !verifyOutputProbe(pr.info, plan)) fail('COMPOSITION_OUTPUT_INVALID');
       return output;
     } finally { this.active -= 1; if (dir) await rm(dir, { recursive: true, force: true }); }
   }
 }
-module.exports = { FfmpegHybridCompositor, readRegularOutput, verifyOutputProbe, FONT_ROOTS, validateStoryboard, validateHero, HERO_MOTIONS, buildFfmpegArgs, buildSandboxArgs, LIMITS, SIZES };
+module.exports = { FfmpegHybridCompositor, readRegularOutput, verifyOutputProbe, buildProbeSandboxArgs, probeHardened, writeImmutableCopy, PROBE_LIMITS, FONT_ROOTS, validateStoryboard, validateHero, HERO_MOTIONS, buildFfmpegArgs, buildSandboxArgs, LIMITS, SIZES };
