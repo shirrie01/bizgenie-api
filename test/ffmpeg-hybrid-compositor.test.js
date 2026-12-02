@@ -100,4 +100,8 @@ test('hero packshot alpha fade-in is gradual, and the hero coexists with the pro
   const faded = blueRegion(await mk(0.8), 1.15), crisp = blueRegion(await mk(0), 1.15); assert.ok(crisp.n > 20000 && faded.n < crisp.n * 0.5, `fade-in is partial early in the window (${faded.n} vs ${crisp.n})`);
   for (const ratio of ['9:16', '1:1', '4:5', '16:9']) { const out = await local().compose({ source: m.source, storyboard: heroBoard(m, {}, { product_image: m.hero, product_position: 'bottom_right', captions: [{ text: 'Find Fonzo near you', start: 2, end: 3.8 }] }), profile: profile(ratio, 4) }); const [W, H] = SIZES[ratio]; const v = probe(out).streams.filter((s) => s.codec_type === 'video')[0]; assert.equal(v.width, W); assert.equal(v.height, H); }
 });
+test('bubblewrap mode with a hero packshot (runs only where the sandbox is usable, e.g. hosted CI): the hero image is a read-only input and is composited centred inside the sandbox', { skip: !sandboxUsable }, async () => {
+  const m = heroMedia(); const out = await new FfmpegHybridCompositor({ fontFile: FONT }).compose({ source: m.source, storyboard: heroBoard(m, { motion: 'rise', fade_seconds: 0.3 }), profile: profile('9:16', 4) });
+  const mid = blueRegion(out, 2); assert.ok(mid.n > 20000 && Math.abs(mid.cx - 360) < 12, JSON.stringify(mid)); assert.equal(blueRegion(out, 0.5).n, 0); assert.equal(blueRegion(out, 3.6).n, 0);
+});
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
