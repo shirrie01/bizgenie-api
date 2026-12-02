@@ -4,6 +4,7 @@
 // under narration (sidechain), the sum is normalised to the target LUFS and limited, and the OUTPUT is re-inspected by the hardened inspector (format, duration, loudness window) before it is returned.
 // No provider, no model, no network. Production isolation is bubblewrap only; 'local' needs allowUnsandboxedForTests (disposable tests).
 const { mkdtemp, writeFile, mkdir, rm, chmod } = require('node:fs/promises');
+const { mkdirExact, mkdtempExact, writeFileExact } = require('./exactFs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const port = require('./stillSandboxPort');
@@ -67,8 +68,8 @@ class AudioMixer {
     if (this.active >= this.maxConcurrent) fail('AUDIO_MIXER_BUSY', 503);
     this.active += 1; let dir;
     try {
-      dir = await mkdtemp(path.join(tmpdir(), 'bg-mix-')); await chmod(dir, 0o700); const outDir = path.join(dir, 'out'); await mkdir(outDir, { mode: 0o777 });
-      const host = plan.stems.map((s, i) => path.join(dir, `in-${i}.${s.ext}`)); for (let i = 0; i < host.length; i++) await writeFile(host[i], plan.stems[i].bytes, { mode: 0o444, flag: 'wx' });
+      dir = await mkdtempExact(path.join(tmpdir(), 'bg-mix-'), 0o700); const outDir = path.join(dir, 'out'); await mkdirExact(outDir, 0o777);
+      const host = plan.stems.map((s, i) => path.join(dir, `in-${i}.${s.ext}`)); for (let i = 0; i < host.length; i++) await writeFileExact(host[i], plan.stems[i].bytes, 0o444);
       const sandboxed = this.isolation === 'bubblewrap'; const innerIn = plan.stems.map((s, i) => (sandboxed ? `/in/in-${i}.${s.ext}` : host[i])); const output = sandboxed ? '/out/output.wav' : path.join(outDir, 'output.wav');
       const cmd = [this.ffmpeg, ...buildMixArgs(plan, { inputs: innerIn, output })]; const argv = sandboxed ? port.buildSandboxArgs({ inputs: host.map((h, i) => [h, innerIn[i]]), outputDir: outDir, command: cmd, bwrap: this.bwrap }) : cmd;
       const res = await port.runHardened(argv, { isolation: this.isolation, bwrap: this.bwrap, timeoutMs: this.timeoutMs, prlimit: this.prlimit, spawn: this.spawn, limits: { cpuSeconds: LIMITS.cpuSeconds, addressSpace: LIMITS.addressSpace, fileSize: LIMITS.outputBytes + MiB }, watch: { dir: outDir, maxBytes: LIMITS.outputBytes + MiB, maxEntries: 8 } });

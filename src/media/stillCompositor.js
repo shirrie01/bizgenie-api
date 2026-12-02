@@ -5,6 +5,7 @@
 // 'local' exists solely for disposable tests and additionally needs allowUnsandboxedForTests: true. It composes a background with the customer's REAL product PNG (alpha required, never
 // regenerated), an optional logo PNG (alpha required) and text, at one of four platform presets. No network, no model call, no provider.
 const { mkdtemp, writeFile, mkdir, realpath, rm, chmod } = require('node:fs/promises');
+const { mkdirExact, mkdtempExact, writeFileExact } = require('./exactFs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const port = require('./stillSandboxPort');
@@ -119,11 +120,11 @@ class StillCompositor {
     if (this.active >= this.maxConcurrent) fail('STILL_COMPOSITOR_BUSY', 503);
     this.active += 1; let dir;
     try {
-      dir = await mkdtemp(path.join(tmpdir(), 'bg-still-')); await chmod(dir, 0o700); const outDir = path.join(dir, 'out'); await mkdir(outDir, { mode: 0o777 });
+      dir = await mkdtempExact(path.join(tmpdir(), 'bg-still-'), 0o700); const outDir = path.join(dir, 'out'); await mkdirExact(outDir, 0o777);
       const fontReal = await realpath(this.fontFile).catch(() => null); if (!fontReal || !this.fontRoots.some((r) => fontReal.startsWith(r)) || !/\.(?:ttf|otf)$/.test(fontReal)) fail('STILL_FONT_INVALID', 503);
       const host = { background: path.join(dir, 'background.bin'), product: path.join(dir, 'product.png'), logo: path.join(dir, 'logo.png'), font: fontReal, texts: plan.texts.map((_, i) => path.join(dir, `text-${i}.txt`)) };
-      const W0 = { mode: 0o444, flag: 'wx' }; await writeFile(host.background, plan.background, W0); if (plan.product) await writeFile(host.product, plan.product.image, W0); if (plan.logo) await writeFile(host.logo, plan.logo.image, W0);
-      for (let i = 0; i < plan.texts.length; i++) await writeFile(host.texts[i], plan.texts[i].text, { ...W0, encoding: 'utf8' });
+      const W = (f, d, enc) => writeFileExact(f, d, 0o444, enc); await W(host.background, plan.background); if (plan.product) await W(host.product, plan.product.image); if (plan.logo) await W(host.logo, plan.logo.image);
+      for (let i = 0; i < plan.texts.length; i++) await W(host.texts[i], plan.texts[i].text, 'utf8');
       const sandboxed = this.isolation === 'bubblewrap'; const ext = plan.format === 'png' ? 'png' : 'jpg';
       const inner = sandboxed ? { background: '/in/background.bin', product: '/in/product.png', logo: '/in/logo.png', texts: plan.texts.map((_, i) => `/in/text-${i}.txt`), output: `/out/output.${ext}` } : { ...host, output: path.join(outDir, `output.${ext}`) };
       const fontArg = sandboxed ? '/in/font.ttf' : fontReal; const cmd = [this.ffmpeg, ...buildStillArgs(plan, inner, { fontFile: fontArg })]; let argv = cmd;

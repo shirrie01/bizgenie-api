@@ -15,6 +15,7 @@
 //   4. user namespaces permitted for bubblewrap (otherwise every run is `unavailable`, fail closed), and ideally a seccomp profile at the container level. No bwrap --seccomp filter is passed: that needs a
 //      pre-compiled BPF program handed over by file descriptor, which this argv-only helper (and its golden argv) does not carry. DEFERRED, see the lane A-2 report.
 const { spawn } = require('node:child_process');
+const { mkdirExact, mkdtempExact, writeFileExact } = require('./exactFs');
 const { constants: FS } = require('node:fs');
 const { mkdir, writeFile, lstat, open, readdir } = require('node:fs/promises');
 const path = require('node:path');
@@ -124,7 +125,7 @@ async function writeImmutableCopy(parentDir, bytes, maxBytes, { dirName = 'verif
   const simple = (n) => typeof n === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(n);
   if (!Buffer.isBuffer(bytes) || bytes.length < 1 || bytes.length > maxBytes || !simple(dirName) || !simple(fileName)) fail();
   const d = path.join(parentDir, dirName), f = path.join(d, fileName); let st;
-  try { await mkdir(d, { mode: 0o700 }); await writeFile(f, bytes, { mode: 0o444, flag: 'wx' }); st = await lstat(f); } catch { fail(); }
+  try { await mkdirExact(d, 0o700); await writeFileExact(f, bytes, 0o444); st = await lstat(f); } catch { fail(); }
   if (!st.isFile() || st.nlink !== 1 || st.size !== bytes.length) fail(); return f;
 }
 

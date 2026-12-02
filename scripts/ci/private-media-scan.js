@@ -6,7 +6,7 @@
 // (pasted transcripts, prices, ledger rows, client names, private strategy text in .md/.txt/.json/.js). A small canary below flags files that label themselves private, but a determined or careless
 // author can omit the label. Plaintext confidentiality still depends on review, CODEOWNERS/branch protection, secret scanning and the founder's privacy rules; passing this guard is NOT a confidentiality clearance.
 // The ONLY exemptions are exact (path, SHA-256) pairs of synthetic test fixtures: a swapped or added file is flagged even inside the fixture directory. No directory or extension is exempt.
-const fs = require('node:fs'); const path = require('node:path'); const { execFileSync } = require('node:child_process'); const { createHash } = require('node:crypto');
+const fs = require('node:fs'); const path = require('node:path'); const { spawnSync } = require('node:child_process'); const { createHash } = require('node:crypto');
 const EXT = new Set(['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi', 'mp3', 'wav', 'aac', 'flac', 'm4a', 'ogg', 'oga', 'ogv', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'avif', 'bmp', 'tif', 'tiff', 'psd', 'ai', 'indd', 'svg', 'pdf', 'zip', '7z', 'rar', 'tar', 'tgz', 'gz', 'bz2', 'xz', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'odt', 'ods', 'csv', 'key', 'numbers', 'pages', 'wmv', 'wma', 'asf', 'flv', 'iso', 'dmg', 'zst', 'lz4', 'sqlite', 'sqlite3', 'db', 'mdb', 'rtf', 'epub', 'opus', 'aiff', 'aif', 'mpg', 'mpeg', '3gp', 'ts', 'mts', 'm2ts', 'raw', 'cr2', 'nef', 'dng', 'exr', 'tga', 'ico', 'icns', 'jfif', 'jp2', 'jxl']);
 const AMBIGUOUS = new Set(['ai', 'key', 'doc', 'ts', 'db', 'raw', 'ico', 'pages', 'numbers', 'iso', 'dmg']); // also ordinary source/config names; flagged only as the FINAL segment, never as an inner segment
 const NAME = /(source|intelligence)[ _-]?pack|operational[ _-]?ledger|private[ _-]?historical|historical[ _-]?handoff|fonzo[ _-]?bg[ _-]?file/i;
@@ -57,21 +57,48 @@ function scanFiles({ files, modeOf, read, size }) { // files: tracked paths; rea
   }
   return bad;
 }
-// Reads the STAGED BLOBS (what a commit would contain), never the working tree: `git ls-files --stage` supplies mode and object id, `git cat-file --batch` supplies the exact bytes.
-// A working-tree copy that differs from the index (cleaned up after `git add`, or modified after) therefore can neither hide a staged leak nor create a false alarm.
-function indexBlobs(root) {
-  const entries = execFileSync('git', ['ls-files', '-z', '--stage'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean).map((l) => { const m = /^(\d{6}) ([0-9a-f]{40,64}) \d\t(.*)$/s.exec(l); if (!m) throw new Error('unparsable index entry'); return { mode: m[1], oid: m[2], file: m[3] }; });
-  const out = entries.length ? execFileSync('git', ['cat-file', '--batch'], { cwd: root, input: entries.map((e) => e.oid).join('\n') + '\n', maxBuffer: 1024 * 1024 * 1024 }) : Buffer.alloc(0);
-  const blobs = new Map(); let pos = 0;
-  for (const e of entries) {
-    const nl = out.indexOf(0x0a, pos); const header = out.subarray(pos, nl).toString('latin1').split(' '); if (header.length !== 3 || header[1] !== 'blob') { if (e.mode === '160000') { blobs.set(e.file, { mode: e.mode, data: Buffer.alloc(0), size: 0 }); pos = nl + 1; continue; } throw new Error('unexpected object in index'); }
-    const size = Number(header[2]); blobs.set(e.file, { mode: e.mode, data: out.subarray(nl + 1, nl + 1 + size), size }); pos = nl + 1 + size + 1;
+// Reads the STAGED BLOBS (what a commit would contain), never the working tree: `git ls-files --stage` supplies mode and object id, `git cat-file --batch-check` supplies each size BEFORE any
+// content is read, and `git cat-file --batch` supplies bytes only for blobs within the read cap, in bounded batches. A working-tree copy that differs from the index can neither hide a staged leak
+// nor create a false alarm. PRE-READ LIMITS (#283): a blob larger than MAX_BYTES (2 MiB; fixtures: HARD_READ_CAP 8 MiB) is never loaded whole - only a 512-byte header is read through a bounded
+// `git cat-file blob` whose maxBuffer kills the child - so a 50 MiB blob is flagged from its size alone and the scanner's memory is bounded by BATCH_BYTES, not by repository size.
+const HEADER_BYTES = 512; const HARD_READ_CAP = MAX_BYTES * 4; const BATCH_BYTES = 32 * 1024 * 1024; const BATCH_ENTRIES = 2000;
+const realGit = (root) => (args, { input, maxBuffer, tolerateOverflow } = {}) => {
+  const r = spawnSync('git', args, { cwd: root, input, maxBuffer });
+  if (r.error && !(tolerateOverflow && r.error.code === 'ENOBUFS')) throw r.error;
+  if (!r.error && r.status !== 0) throw new Error('git ' + args[0] + ' failed');
+  return r.stdout;
+};
+function indexEntries(root, git = realGit(root)) {
+  const raw = git(['ls-files', '-z', '--stage'], { maxBuffer: 256 * 1024 * 1024 }).toString('utf8');
+  const entries = raw.split('\0').filter(Boolean).map((l) => { const m = /^(\d{6}) ([0-9a-f]{40,64}) \d\t(.*)$/s.exec(l); if (!m) throw new Error('unparsable index entry'); return { mode: m[1], oid: m[2], file: m[3], size: 0 }; });
+  const real = entries.filter((e) => e.mode !== '160000'); // gitlinks name commits in another repository: not blobs here
+  if (real.length) {
+    const out = git(['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], { input: real.map((e) => e.oid).join('\n') + '\n', maxBuffer: real.length * 200 + 1024 * 1024 }).toString('latin1').split('\n');
+    real.forEach((e, i) => { const h = (out[i] || '').split(' '); if (h.length !== 3 || h[1] !== 'blob' || !/^\d+$/.test(h[2])) throw new Error('unexpected object in index'); e.size = Number(h[2]); });
+  }
+  return entries;
+}
+function loadBatch(batch, git) { // returns Map file -> {mode,size,data}; data is the whole blob when small enough, else a bounded header only
+  const blobs = new Map(); const whole = [];
+  for (const e of batch) {
+    if (e.mode === '160000') { blobs.set(e.file, { mode: e.mode, data: Buffer.alloc(0), size: 0 }); continue; }
+    const cap = Object.hasOwn(FIXTURES, e.file) ? HARD_READ_CAP : MAX_BYTES;
+    if (e.size <= cap) whole.push(e); else blobs.set(e.file, { mode: e.mode, size: e.size, data: git(['cat-file', 'blob', e.oid], { maxBuffer: HEADER_BYTES, tolerateOverflow: true }).subarray(0, HEADER_BYTES) });
+  }
+  if (whole.length) {
+    const out = git(['cat-file', '--batch'], { input: whole.map((e) => e.oid).join('\n') + '\n', maxBuffer: whole.reduce((n, e) => n + e.size + 200, 1024) }); let pos = 0;
+    for (const e of whole) { const nl = out.indexOf(0x0a, pos); const h = out.subarray(pos, nl).toString('latin1').split(' '); if (h.length !== 3 || h[1] !== 'blob' || Number(h[2]) !== e.size) throw new Error('unexpected object in index'); blobs.set(e.file, { mode: e.mode, size: e.size, data: out.subarray(nl + 1, nl + 1 + e.size) }); pos = nl + 1 + e.size + 1; }
   }
   return blobs;
 }
-function scanRepo(root) {
-  const blobs = indexBlobs(root);
-  return scanFiles({ files: [...blobs.keys()], modeOf: (f) => blobs.get(f).mode, read: (f, n) => blobs.get(f).data.subarray(0, n), size: (f) => blobs.get(f).size });
+function* batches(entries) { let cur = [], bytes = 0; for (const e of entries) { const b = Math.min(e.size, HARD_READ_CAP) + 200; if (cur.length && (bytes + b > BATCH_BYTES || cur.length >= BATCH_ENTRIES)) { yield cur; cur = []; bytes = 0; } cur.push(e); bytes += b; } if (cur.length) yield cur; }
+function indexBlobs(root, opts = {}) { // whole-repo map with bounded data (kept for callers/tests); scanRepo uses batches to bound memory
+  const git = opts.git || realGit(root); const all = new Map(); for (const b of batches(indexEntries(root, git))) for (const [k, v] of loadBatch(b, git)) all.set(k, v); return all;
 }
-module.exports = { scanRepo, indexBlobs, CANARY, scanFiles, signature, base64Payload, nameFindings, FIXTURES, EXT, MAX_BYTES, sha };
+function scanRepo(root, opts = {}) {
+  const git = opts.git || realGit(root); const bad = [];
+  for (const b of batches(indexEntries(root, git))) { const blobs = loadBatch(b, git); bad.push(...scanFiles({ files: [...blobs.keys()], modeOf: (f) => blobs.get(f).mode, read: (f, n) => blobs.get(f).data.subarray(0, n), size: (f) => blobs.get(f).size })); }
+  return bad;
+}
+module.exports = { scanRepo, indexBlobs, indexEntries, HARD_READ_CAP, BATCH_BYTES, CANARY, scanFiles, signature, base64Payload, nameFindings, FIXTURES, EXT, MAX_BYTES, sha };
 if (require.main === module) { const bad = scanRepo(path.join(__dirname, '..', '..')); for (const b of bad) console.error(`${b.file}: ${b.reasons.join('; ')}`); process.exitCode = bad.length ? 1 : 0; }
