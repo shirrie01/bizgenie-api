@@ -161,3 +161,49 @@ test('bubblewrap mode (runs only where the sandbox is usable): the production pa
   const narration = bound('narration', await gen({ duration_seconds: 3 })); const r = await new AudioMixer(MO()).mix({ narration, duration_seconds: 3 }); assert.equal(r.report.ok, true);
   assert.equal((await new AudioInspector().inspect(r.audio, { channels: 2 })).ok, true);
 });
+
+test('CD-3 read-once (review MINOR-1): a getter on `audio` (or on any field) cannot pass the 5 MiB limit with one value and deliver another; the plan holds private copies', async () => {
+  const a = await gen(); const good = bound('narration', a); const big = Buffer.concat([a, Buffer.alloc(6 * 1024 * 1024)]);
+  let reads = 0; const evil = { get audio() { reads += 1; return reads === 1 ? a : big; }, licence: good.licence };
+  await assert.rejects(validateMix({ narration: evil, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INVALID'); assert.equal(reads, 0, 'the accessor is never invoked');
+  await assert.rejects(validateMix({ narration: { audio: big, licence: { ...good.licence, asset_sha256: sha(big) } }, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INPUT_INVALID', 'over 5 MiB is refused');
+  let top = 0; await assert.rejects(validateMix({ get narration() { top += 1; return good; }, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INVALID'); assert.equal(top, 0);
+  const licGetter = { audio: a, get licence() { return good.licence; } }; await assert.rejects(validateMix({ narration: licGetter, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INVALID');
+  // a Proxy is read through ordinary data-property descriptors exactly once per key
+  const gets = []; const px = new Proxy({ audio: a, licence: good.licence }, { get(t, k) { gets.push(k); return t[k]; } }); const plan = await validateMix({ narration: px, duration_seconds: 3 }, LO); assert.deepEqual(gets, []);
+  // mutation of the caller's buffer after validation does not reach the stem bytes (the SHA-256 and the mixed bytes are the same private copy)
+  const mut = Buffer.from(a); const it = bound('music', mut); const p2 = await validateMix({ music: it, duration_seconds: 3 }, LO); mut[100] ^= 0xff; assert.notEqual(p2.stems[0].bytes, mut); assert.equal(sha(p2.stems[0].bytes), p2.stems[0].sha256); assert.ok(plan.stems.length === 1);
+  // resolveAssetLicence called directly reads each property of the asset once and refuses an accessor licence / resolver result
+  let kr = 0; const direct = { get kind() { kr += 1; return kr === 1 ? 'music' : 'sfx'; }, audio: a, licence: bound('music', a).licence }; await resolveAssetLicence(direct, LO).catch(() => {}); assert.equal(kr, 1);
+  await assert.rejects(resolveAssetLicence({ kind: 'music', audio: a, licence: { ...good.licence, get proof_ref() { return 'fixture:synthetic-001'; } } }, LO), (e) => e.code === 'AUDIO_LICENCE_INVALID');
+});
+
+test('CD-3 production licence-resolver hook: only a stored-metadata resolver is accepted under NODE_ENV=production; the echo double is test-only and refused there', async () => {
+  const { createStoredMetadataResolver, isStoredMetadataResolver, assertProductionLicenceResolver, createEchoResolverForTests } = require('../src/media/audioLicence');
+  const a = await gen(); const item = bound('music', a); const prev = process.env.NODE_ENV;
+  const code = async (r, o = {}) => { try { await resolveAssetLicence(item_(r), { now: NOW, ...o }); return 'OK'; } catch (e) { return e.code || e.message; } };
+  const item_ = (r) => ({ kind: 'music', audio: a, licence: item.licence, _r: r });
+  try {
+    delete process.env.NODE_ENV;
+    // outside production the labelled echo double works (test-only) and anything else still needs a resolver
+    const echo = createEchoResolverForTests({ record: item.licence }); assert.equal(echo.testOnly, true); assert.equal(await code(echo, { allowFixture: true, resolver: echo }), 'OK');
+    // a stored-metadata resolver delegates to `load` with only { kind, asset_sha256, proof_ref } (never the request body)
+    const seen = []; const stored = createStoredMetadataResolver({ load: async (q) => { seen.push(q); return item.licence; } }); assert.equal(isStoredMetadataResolver(stored), true); assert.equal(isStoredMetadataResolver(resolver), false); assert.equal(isStoredMetadataResolver(echo), false);
+    assert.equal(await code(stored, { allowFixture: true, resolver: stored }), 'OK'); assert.deepEqual(Object.keys(seen[0]).sort(), ['asset_sha256', 'kind', 'proof_ref']); assert.equal(seen[0].asset_sha256, sha(a));
+    assert.throws(() => createStoredMetadataResolver({}), /STORE_REQUIRED/); assert.throws(() => createStoredMetadataResolver({ load: 'x' }), /STORE_REQUIRED/);
+    assert.equal(assertProductionLicenceResolver(resolver, { allowFixture: true }), true, 'no-op outside production');
+    process.env.NODE_ENV = 'production';
+    // production: the echo double cannot even be created, and neither it, the registry resolver nor any ad-hoc function is accepted by the mixer or by resolveAssetLicence
+    assert.throws(() => createEchoResolverForTests({ record: item.licence }), /TEST_ONLY/);
+    for (const bad of [resolver, createRegistryResolver([{ kind: 'music', record: item.licence }]), async () => item.licence, undefined]) {
+      if (bad !== undefined) { assert.throws(() => new AudioMixer({ ...MO({ licenceOptions: {} }), licenceResolver: bad }), /RESOLVER_NOT_STORED_METADATA/); assert.equal(await code(bad, { resolver: bad }), 'AUDIO_LICENCE_RESOLVER_NOT_STORED_METADATA'); }
+    }
+    assert.throws(() => new AudioMixer({ licenceOptions: {} }), /RESOLVER_NOT_STORED_METADATA/, 'no resolver at all is refused at construction in production');
+    assert.throws(() => new AudioMixer({ licenceResolver: stored, licenceOptions: { allowFixture: true } }), /FIXTURE_LICENCE_FORBIDDEN_IN_PRODUCTION/);
+    const m = new AudioMixer({ licenceResolver: stored, licenceOptions: { now: NOW } }); assert.ok(m instanceof AudioMixer);
+    // a stored-metadata resolver is accepted in production; a 'fixture' record is still refused because allowFixture is off
+    assert.equal(await code(stored, { resolver: stored }), 'AUDIO_LICENCE_FIXTURE_NOT_ALLOWED');
+    const real = bound('music', a, { licence_type: 'licensed_commercial', proof_ref: 'LIC:prod-0001', licensor: 'Example Music Ltd' }); const st2 = createStoredMetadataResolver({ load: async () => real.licence });
+    assert.equal((await resolveAssetLicence({ kind: 'music', audio: a, licence: real.licence }, { now: NOW, resolver: st2 })).licence.licence_type, 'licensed_commercial');
+  } finally { if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev; }
+});

@@ -7,14 +7,13 @@
 const { mkdtemp, mkdir, lstat, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
-const childProcess = require('node:child_process');
 const defaultPort = require('./sandboxPort');
 const { CreativeFingerprintV1, FINGERPRINT_VERSION } = require('./schemas');
 
 const EXTRACTOR_VERSION = 'fp-t1.1';
 const SCENE_THRESHOLD = 0.3, HOOK_WINDOW_SECONDS = 3, TILE = 16, MAX_SAMPLED_FRAMES = 120, HARD_MAX_DURATION_SECONDS = 600, MiB = 1024 * 1024;
 const PARAMS = Object.freeze({ scene_threshold: SCENE_THRESHOLD, hook_window_seconds: HOOK_WINDOW_SECONDS, palette_levels: 4, sample_fps: 1 });
-const FFMPEG = '/usr/bin/ffmpeg', PRLIMIT = '/usr/bin/prlimit';
+const FFMPEG = '/usr/bin/ffmpeg';
 const PASS_LIMITS = Object.freeze({ addressSpace: 1024 * MiB, cpuSeconds: 60, openFiles: 128, fileSize: 4 * MiB, timeoutMs: 60000 });
 
 class FingerprintError extends Error {
@@ -105,23 +104,13 @@ const PASSES = Object.freeze({
   loudness: { out: 'loudness.txt', args: ['-map', '0:a:0', '-vn', '-af', 'ebur128=metadata=1,ametadata=mode=print:key=lavfi.r128.I:file=/out/loudness.txt', '-f', 'null', '-'] },
 });
 
-// Runs one argv under prlimit. Resolves { status: 'ok' | 'unavailable' | 'invalid' }; never throws. `spawn` is injectable so failure behaviour is testable with fakes.
-function runPass(argv, { spawn, timeoutMs }) {
-  return new Promise((resolve) => {
-    let child, stderr = '', stopped = false;
-    const prl = [`--as=${PASS_LIMITS.addressSpace}`, `--cpu=${PASS_LIMITS.cpuSeconds}`, `--nofile=${PASS_LIMITS.openFiles}`, `--fsize=${PASS_LIMITS.fileSize}`, '--core=0', '--'];
-    try { child = spawn(PRLIMIT, [...prl, ...argv], { shell: false, stdio: ['ignore', 'ignore', 'pipe'], env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } }); } catch { return resolve({ status: 'unavailable' }); }
-    const timer = setTimeout(() => { stopped = true; try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
-    child.stderr?.on('data', (d) => { if (stderr.length < 4096) stderr += String(d).slice(0, 4096 - stderr.length); });
-    child.on('error', () => { clearTimeout(timer); resolve({ status: 'unavailable' }); });
-    child.on('close', (code, sig) => {
-      clearTimeout(timer);
-      // Anchored like hardenedSandbox SETUP_FAILURE: only a nonzero exit whose whole stderr is a single bwrap/prlimit setup line is 'unavailable'; a hostile input cannot force it by printing the words.
-      if (code === 127 || (code !== 0 && /^(?:bwrap|prlimit): [^\n]{0,300}\n?$/.test(stderr))) return resolve({ status: 'unavailable' });
-      if (stopped || sig || code !== 0) return resolve({ status: 'invalid' });
-      resolve({ status: 'ok' });
-    });
-  });
+// Runs one bubblewrap argv through the C1 helper (hardenedSandbox.run via the port): argv[0] must be the bubblewrap binary (a host argv rejects and is reported `unavailable`), the writable output
+// directory is watched and the sandbox is killed when it outgrows its budget, and setup-failure stderr is classified by the anchored C1 rule. Resolves { status: 'ok' | 'unavailable' | 'invalid' }; never throws.
+async function runPass(argv, { run, timeoutMs, watch }) {
+  let r;
+  try { r = await run({ argv, timeoutMs, limits: { addressSpace: PASS_LIMITS.addressSpace, cpuSeconds: PASS_LIMITS.cpuSeconds, openFiles: PASS_LIMITS.openFiles, fileSize: PASS_LIMITS.fileSize }, ...(watch ? { watch } : {}) }); } catch { return { status: 'unavailable' }; }
+  if (!r || typeof r !== 'object') return { status: 'unavailable' };
+  return { status: r.status === 'ok' ? 'ok' : r.status === 'unavailable' ? 'unavailable' : 'invalid' };
 }
 
 // Reads one pass output; an empty regular file is a valid "nothing printed" result (e.g. no scene cuts), a missing/special/oversized file is invalid.
@@ -133,9 +122,11 @@ async function readPassOutput(port, file, maxBytes) {
 }
 
 // config: { maxBytes, maxDurationSeconds } are REQUIRED and come from configuration (the reference-video size cap is an UNRESOLVED founder decision: no default here).
-// input: { bytes, asset_ref: { asset_id, sha256 }, scope }. deps: { port, spawn, now, tmpRoot } (all optional; defaults are the real port and child_process.spawn).
+// input: { bytes, asset_ref: { asset_id, sha256 }, scope }. deps: { port, now, tmpRoot, timeoutMs } (all optional; defaults are the real port).
 async function extractFingerprintT1({ bytes, asset_ref, scope }, config, deps = {}) {
-  const port = deps.port || defaultPort, spawn = deps.spawn || childProcess.spawn, now = deps.now || (() => new Date());
+  // Test seam only: an injected port can replace the sandbox, so it is refused in production (there is no unsandboxed mode).
+  if (deps.port !== undefined && process.env.NODE_ENV === 'production') throw new TypeError('FINGERPRINT_TEST_PORT_FORBIDDEN_IN_PRODUCTION');
+  const port = deps.port || defaultPort, now = deps.now || (() => new Date());
   if (!config || !Number.isSafeInteger(config.maxBytes) || config.maxBytes < 1 || !Number.isFinite(config.maxDurationSeconds) || config.maxDurationSeconds <= 0 || config.maxDurationSeconds > HARD_MAX_DURATION_SECONDS) throw new TypeError('FINGERPRINT_CONFIG_REQUIRED');
   if (!Buffer.isBuffer(bytes) || bytes.length < 1 || bytes.length > config.maxBytes) fail('FINGERPRINT_INPUT_INVALID');
   // Only a real ISO MP4 reaches the tools.
@@ -153,7 +144,7 @@ async function extractFingerprintT1({ bytes, asset_ref, scope }, config, deps = 
     const run = async (name) => {
       const pass = PASSES[name];
       const argv = port.buildSandboxArgs({ inputs: [[copy, '/in/src.mp4']], outputDir: outDir, command: [FFMPEG, ...GUARD, ...pass.args] });
-      const res = await runPass(argv, { spawn, timeoutMs: deps.timeoutMs || PASS_LIMITS.timeoutMs });
+      const res = await runPass(argv, { run: port.run, timeoutMs: deps.timeoutMs || PASS_LIMITS.timeoutMs, watch: { dir: outDir, maxBytes: PASS_LIMITS.fileSize, maxEntries: 8 } });
       if (res.status === 'unavailable') fail('FINGERPRINT_SANDBOX_UNAVAILABLE', 503);
       if (res.status !== 'ok') fail('FINGERPRINT_INPUT_INVALID');
       return readPassOutput(port, path.join(outDir, pass.out), 1 * MiB);

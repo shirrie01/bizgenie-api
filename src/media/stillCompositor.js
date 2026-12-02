@@ -8,6 +8,7 @@ const { mkdtemp, writeFile, mkdir, realpath, rm, chmod } = require('node:fs/prom
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const port = require('./stillSandboxPort');
+const { snapshotInput } = require('./inputSnapshot');
 const { fail, MiB } = port;
 
 const LIMITS = Object.freeze({ backgroundBytes: 8 * MiB, overlayBytes: 5 * MiB, outputBytes: 16 * MiB, maxEdge: 4096, minEdge: 16, maxPixels: 12 * 1000 * 1000, texts: 4, lines: 3, line: 40, timeoutMs: 60000, cpuSeconds: 60, addressSpace: 3072 * MiB });
@@ -36,7 +37,9 @@ const within = (v, d, lo, hi, code) => { const x = v === undefined ? d : v; if (
 const hex = (v, code) => { if (!/^#[0-9a-fA-F]{6}$/.test(v)) fail(code); return v.slice(1); };
 const onlyKeys = (o, keys, code) => { if (!o || typeof o !== 'object' || Array.isArray(o) || Object.keys(o).some((k) => !keys.includes(k))) fail(code); };
 
-function validateStillStoryboard(storyboard, profile, background) {
+function validateStillStoryboard(rawStoryboard, rawProfile, rawBackground) {
+  // CD-3 (review MINOR-1): all three inputs are read ONCE here (own data properties only, Buffers copied); every check and the plan use only the snapshot, so a getter cannot pass a limit and then deliver other bytes.
+  const profile = snapshotInput(rawProfile, () => fail('STILL_PROFILE_UNSUPPORTED')), storyboard = snapshotInput(rawStoryboard, () => fail('STILL_STORYBOARD_INVALID')), background = snapshotInput(rawBackground, () => fail('STILL_BACKGROUND_INVALID'));
   const ratio = profile && profile.aspect_ratio; const format = profile && profile.format !== undefined ? profile.format : 'png';
   if (!profile || typeof profile !== 'object' || typeof ratio !== 'string' || typeof format !== 'string' || !Object.hasOwn(PRESETS, ratio) || !Object.hasOwn(FORMATS, format) || Object.keys(profile).some((k) => !['aspect_ratio', 'format'].includes(k))) fail('STILL_PROFILE_UNSUPPORTED');
   onlyKeys(storyboard, KEYS, 'STILL_STORYBOARD_INVALID');

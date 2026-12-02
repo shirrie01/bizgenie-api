@@ -152,3 +152,15 @@ test('hostile text never reaches the filter graph: a caption that tries filter i
 test('bubblewrap mode (runs only where the sandbox is usable): the production path composes and verifies inside the sandbox', { skip: !sandboxUsable }, async () => {
   const out = await new StillCompositor({ fontFile: FONT }).compose({ background: bg(), storyboard: { product_image: product(), texts: [{ text: 'Sandboxed' }] }, profile: { aspect_ratio: '9:16' } }); const d = decodePng(out); assert.deepEqual([d.width, d.height], [1080, 1920]); assert.ok(near(d.at(540, 960), RED));
 });
+
+test('CD-3 read-once (review MINOR-1): accessors and Proxy traps cannot make the size/kind checks and the composed bytes disagree', async () => {
+  const b = bg(), prod = product(); let reads = 0;
+  assert.throws(() => validateStillStoryboard({}, { aspect_ratio: '1:1' }, Object.defineProperty({}, 'x', { get: () => b })), (e) => e.code === 'STILL_BACKGROUND_INVALID');
+  assert.throws(() => validateStillStoryboard({ get product_image() { reads += 1; return prod; } }, { aspect_ratio: '1:1' }, b), (e) => e.code === 'STILL_STORYBOARD_INVALID');
+  assert.throws(() => validateStillStoryboard({ texts: [{ get text() { reads += 1; return 'Hi'; } }] }, { aspect_ratio: '1:1' }, b), (e) => e.code === 'STILL_STORYBOARD_INVALID');
+  assert.throws(() => validateStillStoryboard({}, { get aspect_ratio() { reads += 1; return '1:1'; } }, b), (e) => e.code === 'STILL_PROFILE_UNSUPPORTED');
+  assert.equal(reads, 0, 'no accessor was ever invoked');
+  const c = local({ spawn: fakeSpawn(({ c: ch }) => ch.emit('close', 1)) }); await assert.rejects(c.compose({ get background() { reads += 1; return b; }, storyboard: {}, profile: { aspect_ratio: '1:1' } }), () => true); assert.equal(reads, 1, 'a top-level accessor is read exactly once');
+  const big = Buffer.concat([b, Buffer.alloc(9 * 1024 * 1024)]); assert.throws(() => validateStillStoryboard({}, { aspect_ratio: '1:1' }, big), (e) => e.code === 'STILL_BACKGROUND_INVALID');
+  const plan = validateStillStoryboard({ product_image: prod }, { aspect_ratio: '1:1' }, b); prod[40] ^= 0xff; assert.notDeepEqual(plan.product.image, prod);
+});

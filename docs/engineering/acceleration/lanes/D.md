@@ -53,3 +53,10 @@ Deficiencies and notes:
 - The licence resolver, the licence-type roster and what a real store looks like remain the captain's wiring (UNRESOLVED founder decision); date-only `term.end` still means the start of that day (unchanged semantics).
 - `src/reference-studio/sandboxPort.js` and fingerprintT1 are lane C and untouched here (same unanchored regex noted in m-D5/m-C3).
 - Not independently reviewed.
+
+## CD-3 minors (BG-ACCELERATION-01; implementer's record, not an independent review)
+
+Branch `acc01-cd3-minors`. Responds to R3 MINOR-1 (audio / still part) and the lane D condition on the licence resolver.
+
+- **Read once**: `src/media/inputSnapshot.js` snapshots caller input synchronously at the boundary (own data properties only, accessors refused, Buffers copied, depth and array bounds). `AudioMixer.mix` / `validateMix`, `resolveAssetLicence` (asset object, licence claim, resolver result) and `validateStillStoryboard` / `StillCompositor.compose` check size, kind, hash and use bytes ONLY from the snapshot, so a getter on `audio` cannot pass the 5 MiB limit and deliver other bytes. Accessor inputs are refused with the tool's invalid-input code.
+- **Production licence resolver hook**: `createStoredMetadataResolver({ load })` is the only resolver accepted when `NODE_ENV=production` (checked when `AudioMixer` is constructed and on every `resolveAssetLicence` call, error `AUDIO_LICENCE_RESOLVER_NOT_STORED_METADATA`, 503). `load({ kind, asset_sha256, proof_ref })` must read STORED intake / provider metadata, never request data. `createRegistryResolver` and any ad-hoc function count as test doubles in production. `allowFixture: true` is refused at construction in production. `createEchoResolverForTests({ record })` is a labelled (`testOnly`) double that trusts the record it is given; it refuses to be created or to answer under `NODE_ENV=production`. Wiring the real `load` to the stored metadata is still an operator task (nothing here is mounted).
