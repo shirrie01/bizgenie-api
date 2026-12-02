@@ -14,7 +14,7 @@ const J = 'test/acc01-founder-journey.test.js';
 const GUARD = 'src/reference-studio/referenceGuard.js';
 const MUTATIONS = [
   { id: 'M01', guard: 'reference_only branch of decideRelease', file: GUARD, edits: [["    if (referenceOnly) return deny('REFERENCE_ONLY');\n", '']], tests: [J] },
-  { id: 'M02', guard: 'expiry denial (ASSET_EXPIRED)', file: GUARD, edits: [["|| t <= now.getTime()) return deny('ASSET_EXPIRED');", ") return deny('ASSET_EXPIRED');"]], tests: [J] },
+  { id: 'M02', guard: 'expiry denial (ASSET_EXPIRED)', file: GUARD, edits: [["  if (isExpired(asset.expires_at, now)) return deny('ASSET_EXPIRED');", ""]], tests: [J] },
   { id: 'M03', guard: 'consent denial (CONSENT_MISSING)', file: GUARD, edits: [["    if (asset.people_present === true && nil(asset.consent_ref)) return deny('CONSENT_MISSING');\n", '']], tests: [J] },
   { id: 'M04', guard: 'people_present undeclared denial (PEOPLE_UNDECLARED)', file: GUARD, edits: [["    if (nil(asset.people_present) && DECLARED_FIELDS.some((k) => !nil(asset[k]))) return deny('PEOPLE_UNDECLARED');\n", '']], tests: [J] },
   { id: 'M05', guard: 'evidence HMAC integrity check', file: 'src/quality/creativeAcceptance.js', edits: [["      if (!digestMatches(e.evidence_digest, evidenceDigest(c, e, fp, evidenceKey, binding))) { bad('EVIDENCE_INTEGRITY'); continue; } attested.push(c);\n", '']], tests: [J] },
@@ -28,7 +28,7 @@ const MUTATIONS = [
   { id: 'M11', guard: 'calendar never presents a scheduled item as published', file: 'src/campaigns/workspaceCalendar.js', edits: [["occurrence_kind:publication?'published':schedule?'scheduled':'unscheduled'", "occurrence_kind:publication||schedule?'published':'unscheduled'"]], tests: [J] },
   { id: 'M12', guard: 'insert-time rights stripping (allowedUsesForIntake)', file: GUARD, edits: [['  return ok ? [...uses] : uses.filter((u) => !GENERATE_REFERENCE_RIGHTS.includes(u));', '  return [...uses];']], tests: [J] },
   { id: 'M13', guard: 'read-time release check in referenceForGeneration', file: 'src/media-intake/service.js', edits: [["   if(!decideRelease({asset:row,destination:{kind:'generation_provider',tenant_id:scope.tenant_id},now:this.now()}).allowed)throw new QuoteError('RESOURCE_NOT_AVAILABLE',404);", '']], tests: [J] },
-  { id: 'M14', guard: 'loader-level intake release check (findAuthorizedReference)', file: 'src/media/repository.js', edits: [['    if (intake && !decideRelease({ asset: intake, destination: { kind: "generation_provider", tenant_id: tenantId }, now }).allowed) return null;\n', '']], tests: [J] },
+  { id: 'M14', guard: 'loader-level intake release check (findAuthorizedReference)', file: 'src/media/repository.js', edits: [['      ? decideRelease({ asset: intake, destination: { kind: "generation_provider", tenant_id: asset.tenant_id }, now }).allowed\n', '      ? true\n']], tests: [J] },
 ];
 
 function copyTree(dest) {
