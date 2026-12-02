@@ -43,7 +43,7 @@ Expected report fields: `schema: acc01-offline-journey.v1`, `status: PASS`, `evi
 ## 6. What this does NOT evidence (gates preserved)
 - **Runtime**: no Cloud Run, no hosted media sandbox beyond the GitHub runner (real bubblewrap passes there; Cloud Run user-namespace support is unknown). Packet A-01 prepared, **not approved**; USD 2 allowance not approved.
 - **Migrations**: drafts only (`20261204090000`, `20261205090000`); chain rehearsed on PostgreSQL 16 only; PG17 rehearsal outstanding; nothing applied live.
-- **Rights**: consent and licence references are self-attested; assets without an intake row and expiry in preview/list are under correction (lane C-4, status in section 7); `MEDIA_RELEASE_REQUIRE_C5` is OFF pending a founder decision.
+- **Rights**: consent and licence references are self-attested; expiry in preview/list and assets without an intake row are now enforced in source (lane C-4, #301); the enabling migration is a draft; `MEDIA_RELEASE_REQUIRE_C5` is OFF pending a founder decision.
 - **Quality**: advisory only, `blocks:false`. Thresholds, evaluator roster and Canon Amendment B unresolved; evidence has no expiry; not wired to routes.
 - **Commercial**: credit prices, quote classes, live Stripe, webhooks, publication connectors not exercised. GBP 25 allowance not approved.
 - **Providers/audio**: provider, licence roster and stored-metadata resolver unwired.
@@ -51,4 +51,15 @@ Expected report fields: `schema: acc01-offline-journey.v1`, `status: PASS`, `evi
 - **Independent assurance**: no Codex verdict on Claude lanes; no exact-head acceptance.
 
 ## 7. Freeze record
-(Completed by the integration captain at freeze; do not edit by hand.)
+| Field | Value |
+|---|---|
+| Code head under test | `7b8892b4d919968c02a0ef615f47b9bd29ce1d59` |
+| Code-head hosted CI | run 46986904346, both jobs success |
+| Local suite on code head | 1637 tests, 0 fail, 11 skipped (database/sandbox-gated, covered by hosted CI) |
+| Offline journey | PASS, SIMULATED, networkAttempts 0, publishedItems 0, providerCalls 0 |
+| Mutations | 16/16 as documented |
+| Documentation head | the commit that adds this record; documents only, no CI claim of its own |
+| Previous checkpoint code head | `fa6aa4b2` (run 46956164662) |
+| Codex PRs in the candidate | #290 `2a8dcf17`, #291 `1ad38c1b` (merged for integration testing; Codex acceptance pending) |
+| WEB | #100 `780bf32f` not merged; failing checks inherited from pinned WEB main |
+| Independent review | Claude fresh-context only (R1a, R1b, R2, R3, R4); no Codex verdict on Claude lanes |
