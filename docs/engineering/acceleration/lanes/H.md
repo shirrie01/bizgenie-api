@@ -14,7 +14,7 @@ One deterministic, in-process walk of a synthetic founder through the real expre
 | `test/support/acc01-journey/{workspaceAuthorization,intakeWorld,billingWorld,qualityWorld,creativeWorld,determinism,noNetworkGuard}.js` | Adapters, fakes and the local no-network guard |
 | `scripts/acc01-journey/offline.js` + `npm run journey:offline` | Prints one JSON evidence report; exit 0 only if every step passes, `networkAttempts` is 0 and `publishedItems` is 0 |
 
-No production code under `src/` was added or changed. `package.json` gained only the `journey:offline` script. No other lane's file was edited.
+No production code under `src/` was added or changed. `package.json` gained only the `journey:offline` and (H-2) `journey:mutations` scripts. No other lane's file was edited.
 
 ## Journey steps (report ids: `onboarding`, `brand_product_intake`, `campaign`, `content_plan_items`, `treatment_dna_quality`, `mocked_payment_entitlement`, `still_carousel_composition`, `calendar_draft_schedule`)
 1. Onboarding: bootstrap (idempotent), draft save/replay/stale, resume, incomplete-draft refusal, Brand Brain correction, confirmation.
@@ -54,6 +54,40 @@ The existing `scripts/golden-journey/no-real-network.js` was not reused because 
 7. The quality service and DNA persistence are not wired to any route or revision command (lane B notes already say so); the harness calls them directly.
 8. The product has no "draft schedule" state: `scheduled` is the lowest calendar commitment. Nothing publishes only because no `socialPublishingService` is wired and the in-memory repo has no dispatcher; if the captain wires a scheduler, this harness must be re-run with a publication-spy.
 9. Intake asset ids come from `randomUUID` inside the service, so they are in the report but excluded from `journey_digest_sha256`. The customer-workspace service uses the real clock for Brand Brain timestamps (hash strips them).
+
+## H-2: false-assurance gaps closed, and the mutation table
+
+Source of the gaps: independent re-check R3 (scratchpad `reviews/R3-recheck-fixes.md`, "Lane H harness"). This is SIMULATED evidence; no independent review of H-2 is claimed.
+
+Changes (tests/support/docs only; no `src/` file edited):
+1. `brand_product_intake` now ingests reference_only assets that declare **every** other guard fact (`people_present:false`; and a twin with `people_present:true` + `consent_ref`; future expiry). The journey asserts `decideRelease(...).reason === 'REFERENCE_ONLY'` for both, and that the very same row with the reference_only markers flipped is releasable, so no other guard can be masking the branch.
+2. `treatment_dna_quality` now submits evidence that would pass on every criterion but carries forged digests (old unkeyed SHA-256, HMAC under the wrong key, all-zero, absent) and asserts each is ineligible and flagged `EVIDENCE_INTEGRITY`; a keyed control with the same content is eligible. Removing the HMAC check turns the journey red.
+3. `brand_product_intake` also proves **insert-time stripping** (reference_only `media_assets.allowed_uses` lacks every `*.generate.reference`; owned keeps it) and, separately, **read-time/loader denial** when `allowed_uses` wrongly advertises the right: both the real `referenceForGeneration` (forged row restored afterwards) and the real `RightsAwareMediaReferenceLoader` over `InMemoryMediaAssetRepository.setIntake` (denied with `MEDIA_ASSET_NOT_AVAILABLE`, zero bytes read; owned control is served).
+4. New negative tests: stored row with rights facts but `people_present` null is refused (`PEOPLE_UNDECLARED`); per-revision evidence cap (`QUALITY_RECORD_LIMIT`, over-cap record not stored). `createWorld({ quality: { maxPerRevision } })` added for the latter.
+5. `npm run journey:mutations` (`scripts/acc01-journey/mutations.js`): copies the tree to an OS temp dir (node_modules symlinked, `.git` excluded), checks the unmutated copy is green, applies ONE exact text replacement per guard (fails if it does not match exactly once), runs the named tests, expects red, restores and deletes the copy. The real tree is never written. Deterministic and offline (about 25 s). Mutations `M09a/M09b` are expected to survive (see below). `node scripts/acc01-journey/mutations.js M01 M05` runs a subset.
+
+### Mutation table (throwaway copy; "before" = integration/acc-01 @ 3c89922 harness, "after" = H-2)
+
+| ID | Guard disabled | Journey before H-2 | Journey after H-2 | Tests that went red after (examples) |
+|---|---|---|---|---|
+| M01 | `decideRelease` REFERENCE_ONLY branch | SURVIVED (masked by PEOPLE_UNDECLARED) | RED (9) | all journey steps + reference-only negative |
+| M02 | expiry (`ASSET_EXPIRED`) | RED | RED (1) | asset that expires after intake |
+| M03 | consent (`CONSENT_MISSING`) | RED | RED (1) | consent-less people asset |
+| M04 | people undeclared (`PEOPLE_UNDECLARED`) | SURVIVED | RED (1) | stored row with null `people_present` (new) |
+| M05 | evidence HMAC integrity check | SURVIVED | RED (2) | journey `treatment_dna_quality` (forged evidence) |
+| M06 | per-revision evidence cap | SURVIVED | RED (1) | evidence record cap test (new) |
+| M07 | audio licence <-> asset SHA-256 binding | not reachable from the journey | not reachable; `test/audio-pipeline.test.js` goes RED (4) | licence binds to bytes and resolver (M-D1) |
+| M08 | carousel text policy refusal | RED | RED (1) | refused composition releases its reservation |
+| M09 | tenant isolation: trusted-scope pin + membership both removed | RED | RED (1) | second founder cannot read/list/schedule/create |
+| M09a | trusted-scope pin alone | n/a | survives (expected) | membership check still denies: redundant layers |
+| M09b | membership check alone | n/a | survives (expected) | trusted-scope pin still denies: redundant layers |
+| M10 | idempotency replay / no double charge | RED | RED (1) | replayed key does not double-charge |
+| M11 | calendar presents scheduled as published | RED | RED (3) | calendar step + calendar-never-publishes negative |
+| M12 | insert-time stripping (`allowedUsesForIntake`) | SURVIVED | RED (9) | `brand_product_intake` stripping checks |
+| M13 | read-time release check in `referenceForGeneration` | RED | RED (10) | forged-`allowed_uses` check + expiry/consent negatives |
+| M14 | loader-level intake check (`findAuthorizedReference`) | SURVIVED | RED (9) | real loader denial check |
+
+Honest limits: M11 mutates how the calendar projection labels a scheduled entry; it does not model a dispatcher that actually posts (none is wired; see deviation 8 above). M09 shows tenant isolation in this world is two independent layers, so a single-layer regression would not be seen by the journey alone. Mutations are single text replacements in the in-memory/pure code paths the journey exercises; SQL twins, RLS, PG and a real sandbox are still not covered here.
 
 ## Skipped tests
 None. No test in this lane is gated on a database or on bubblewrap.

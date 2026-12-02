@@ -95,6 +95,16 @@ describe('negative: reference-only, expired and consent-less assets', () => {
   });
 });
 
+describe('negative: people_present undeclared on a stored row', () => {
+  it('a stored row that declares rights facts but not people_present is refused for generation (PEOPLE_UNDECLARED), while the declared twin is released', async () => {
+    const { world, scope, intake } = await prepared('intake'); const right = { requiredRight: 'image.generate.reference' }; const now = world.now();
+    assert.ok(await world.intake.service.referenceForGeneration(FOUNDER_ACTOR, intake.owned.asset_id, scope, right), 'control: declared people_present=false is releasable');
+    const row = world.intake.intakes.get(intake.owned.asset_id); row.people_present = null;
+    assert.equal(decideRelease({ asset: row, destination: { kind: 'generation_provider', tenant_id: scope.tenant_id }, now }).reason, 'PEOPLE_UNDECLARED');
+    assert.equal((await codeOf(world.intake.service.referenceForGeneration(FOUNDER_ACTOR, intake.owned.asset_id, scope, right))).code, 'RESOURCE_NOT_AVAILABLE');
+  });
+});
+
 describe('negative: entitlement, credits and idempotency', () => {
   const run = (world, scope, over) => world.billing.paidRun({ tenantId: scope.tenant_id, projectId: scope.project_id, executionClass: 'image.normal', generationId: 'gen_n_1', idempotencyKey: 'n.run', ...over });
 
@@ -200,6 +210,17 @@ describe('negative: the quality gate is advisory and cannot block', () => {
     const scheduled = await scheduleDraft(world, { scope: o.scope, campaignId: c.campaignId, variant: items.textVariant, version: items.version });
     assert.ok(scheduled.ids.schedule_id, 'approval and scheduling proceed despite every criterion failing');
     assert.equal((await world.quality.service.list({ scope, revision_id: items.textVariant.current_revision_id })).length, 1);
+  });
+
+  it('the per-revision evidence record cap holds: records beyond the cap are refused and not stored (QUALITY_RECORD_LIMIT)', async () => {
+    const world = createWorld({ quality: { maxPerRevision: 2 } }); const o = await onboard(world); await intakeAssets(world, o.scope);
+    const c = await createCampaign(world, o.scope); const items = await planAndItems(world, o.scope, c.campaignId, c.version);
+    const subjectN = (n) => ({ content_kind: 'copy', asset_version_id: `text:cap-check-${n}`, asset_sha256: String(n).repeat(64), campaign_brief_id: c.campaignId, brand_brain_version: '1', provider: 'fake.still.v1', model: 'none' }); // distinct subjects: identical records are de-duplicated, not counted
+    const scope = { ...o.scope, campaign_id: c.campaignId, content_item_id: items.textItemId, variant_id: items.textVariant.variant_id };
+    const call = (n) => { const subject = subjectN(n); return world.quality.service.assess({ scope, revision_id: items.textVariant.current_revision_id, subject, evidence: world.quality.buildEvidence(subject) }); };
+    assert.equal((await call(1)).recorded, true); assert.equal((await call(2)).recorded, true);
+    const third = await call(3); assert.equal(third.recorded, false); assert.equal(third.eligible, false); assert.match(JSON.stringify(third), /QUALITY_RECORD_LIMIT/);
+    assert.equal((await world.quality.service.list({ scope, revision_id: items.textVariant.current_revision_id })).length, 2, 'the over-cap record was not stored');
   });
 
   it('is default-off: no flag means no service, and an enabled gate without a pinned policy refuses to construct', () => {

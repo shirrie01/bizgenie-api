@@ -59,7 +59,7 @@ function createWorld({ nowIso = FIXED_NOW, quality = {} } = {}) {
     env: {}, logger: SILENT,
   });
   const billing = createBillingWorld({ now });
-  const qualityWorld = createQualityWorld({ now, newId: qualityIds, blockingAuthorisation: quality.blockingAuthorisation });
+  const qualityWorld = createQualityWorld({ now, newId: qualityIds, blockingAuthorisation: quality.blockingAuthorisation, maxPerRevision: quality.maxPerRevision });
   const creative = createCreativeWorld({ now });
   const client = request(app);
   const as = (call, who = 'founder') => call.set('authorization', `Bearer ${TOKENS[who]}`);
