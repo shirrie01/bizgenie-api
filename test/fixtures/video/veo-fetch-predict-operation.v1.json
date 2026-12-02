@@ -1,10 +1,80 @@
 {
-  "_provenance": "DOCUMENTED-CONTRACT FIXTURE (google.longrunning.Operation, proto3 JSON: `done` is omitted while false). NOT a captured production payload: replace/confirm with ~/.bg-private/veo-response-schema.captured.json from scripts/video/veo-response-diagnostic.js. Placeholders: {{OP}} operation name, {{PREFIX}} configured output prefix.",
-  "processing_done_omitted": { "name": "{{OP}}" },
-  "processing_done_omitted_with_metadata": { "name": "{{OP}}", "metadata": { "@type": "type.googleapis.com/google.cloud.aiplatform.v1.GenerateVideoResponse" } },
-  "processing_done_false": { "name": "{{OP}}", "done": false },
-  "completed_one_video": { "name": "{{OP}}", "done": true, "response": { "@type": "type.googleapis.com/cloud.ai.large_models.vision.GenerateVideoResponse", "raiMediaFilteredCount": 0, "videos": [ { "gcsUri": "{{PREFIX}}sample_0.mp4", "mimeType": "video/mp4" } ] } },
-  "completed_gcsUris_form": { "name": "{{OP}}", "done": true, "response": { "gcsUris": [ "{{PREFIX}}sample_0.mp4" ] } },
-  "safety_filtered_no_video": { "name": "{{OP}}", "done": true, "response": { "raiMediaFilteredCount": 1, "raiMediaFilteredReasons": [ "code" ] } },
-  "provider_failure": { "name": "{{OP}}", "done": true, "error": { "code": 13, "message": "internal" } }
+  "_provenance": "Two evidence classes, kept distinct. (1) CAPTURED: the TERMINAL completed response schema was captured from the real provider on 2 Dec 2026 (sanitised structure only; #191 comment 7330626014): name string; done boolean true; response {@type string, raiMediaFilteredCount number=0, videos[1] {gcsUri string, mimeType string}}; the @type VALUE and all URIs/ids were not retained. (2) DOCUMENTED-BUT-UNCAPTURED: the original in-progress response was NOT captured; omission of `done` while running follows the google.longrunning.Operation proto3 JSON contract and the first-poll failure; it is a strongly supported hypothesis, not retrospective proof. Placeholders: {{OP}} operation name, {{PREFIX}} configured output prefix.",
+  "processing_done_omitted": {
+    "name": "{{OP}}"
+  },
+  "processing_done_omitted_with_metadata": {
+    "name": "{{OP}}",
+    "metadata": {
+      "@type": "type.googleapis.com/google.cloud.aiplatform.v1.GenerateVideoResponse"
+    }
+  },
+  "processing_done_false": {
+    "name": "{{OP}}",
+    "done": false
+  },
+  "completed_one_video": {
+    "name": "{{OP}}",
+    "done": true,
+    "response": {
+      "@type": "type.googleapis.com/cloud.ai.large_models.vision.GenerateVideoResponse",
+      "raiMediaFilteredCount": 0,
+      "videos": [
+        {
+          "gcsUri": "{{PREFIX}}sample_0.mp4",
+          "mimeType": "video/mp4"
+        }
+      ]
+    }
+  },
+  "completed_gcsUris_form": {
+    "name": "{{OP}}",
+    "done": true,
+    "response": {
+      "gcsUris": [
+        "{{PREFIX}}sample_0.mp4"
+      ]
+    }
+  },
+  "safety_filtered_no_video": {
+    "name": "{{OP}}",
+    "done": true,
+    "response": {
+      "raiMediaFilteredCount": 1,
+      "raiMediaFilteredReasons": [
+        "code"
+      ]
+    }
+  },
+  "provider_failure": {
+    "name": "{{OP}}",
+    "done": true,
+    "error": {
+      "code": 13,
+      "message": "internal"
+    }
+  },
+  "_verification": {
+    "completed_one_video": "captured-schema",
+    "processing_done_omitted": "documented-uncaptured",
+    "processing_done_omitted_with_metadata": "documented-uncaptured",
+    "processing_done_false": "documented-uncaptured",
+    "completed_gcsUris_form": "documented-uncaptured",
+    "safety_filtered_no_video": "documented-uncaptured",
+    "provider_failure": "documented-uncaptured"
+  },
+  "_captured_terminal_schema": {
+    "name": "string",
+    "done": "boolean",
+    "response": {
+      "@type": "string",
+      "raiMediaFilteredCount": "number",
+      "videos": [
+        {
+          "gcsUri": "string",
+          "mimeType": "string"
+        }
+      ]
+    }
+  }
 }

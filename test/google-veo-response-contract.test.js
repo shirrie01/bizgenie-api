@@ -37,6 +37,19 @@ describe('fetchPredictOperation response contract (proto3 JSON long-running oper
   });
 });
 
+describe('evidence classes: captured terminal response vs documented-but-uncaptured in-progress response', () => {
+  const kind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
+  const schemaOf = (v) => (v && typeof v === 'object' ? (Array.isArray(v) ? [schemaOf(v[0])] : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, schemaOf(x)]))) : kind(v));
+  it('the completed fixture has EXACTLY the schema captured from the real provider (2 Dec 2026), and is accepted by the adapter', async () => {
+    const f = fill(FIX.completed_one_video); assert.deepEqual(schemaOf(f), FIX._captured_terminal_schema); assert.equal(f.done, true); assert.equal(f.response.raiMediaFilteredCount, 0); assert.equal(f.response.videos.length, 1); assert.deepEqual(Object.keys(f.response.videos[0]).sort(), ['gcsUri', 'mimeType']); assert.equal((await poll(f)).status, 'completed');
+  });
+  it('every scenario is labelled; ONLY the terminal-complete scenario claims captured evidence; the in-progress (omitted done) response stays documented-but-uncaptured', () => {
+    const names = Object.keys(FIX).filter((k) => !k.startsWith('_')); assert.deepEqual(Object.keys(FIX._verification).sort(), names.sort());
+    assert.deepEqual(names.filter((n) => FIX._verification[n] === 'captured-schema'), ['completed_one_video']); for (const n of ['processing_done_omitted', 'processing_done_omitted_with_metadata', 'processing_done_false']) assert.equal(FIX._verification[n], 'documented-uncaptured');
+    assert.match(FIX._provenance, /original in-progress response was NOT captured/);
+  });
+});
+
 describe('service integration with the REAL provider class: job and credit-relevant state transitions', () => {
   function harness(responses) {
     const t = providerWith(responses); const repository = new InMemoryVideoGenerationRepository(); const saves = { n: 0 };
