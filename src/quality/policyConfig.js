@@ -1,7 +1,7 @@
 'use strict';
 // C3 server-owned policy configuration. Version and digest come from the server environment, NEVER from a customer-editable row or a request body.
 // The policy content itself is supplied by the server (deploy-time code/config) and is accepted only if it validates AND its canonical digest equals the pinned digest.
-const { validatePolicy, policyDigest, validEvidenceKey } = require('./creativeAcceptance');
+const { validatePolicy, policyDigest, validEvidenceKey, normalizeEvidenceKey } = require('./creativeAcceptance');
 const REF = /^[A-Za-z0-9_.:-]{1,120}$/; const HEX = /^[0-9a-f]{64}$/;
 class QualityConfigError extends Error { constructor(code) { super(code); this.name = 'QualityConfigError'; this.code = code; } }
 // Only the exact string 'true' enables; anything else (unset, 'TRUE', '1', 'yes') is off.
@@ -28,6 +28,6 @@ function resolveTrustedPolicy(config, policy) {
 function resolveEvidenceKey(config, explicit) {
   const key = explicit !== undefined && explicit !== null ? explicit : config && config.evidence_key;
   if (!validEvidenceKey(key)) throw new QualityConfigError('QUALITY_EVIDENCE_KEY_MISSING');
-  return typeof key === 'string' ? Buffer.from(key, 'utf8') : Buffer.from(key);
+  return normalizeEvidenceKey(key);
 }
 module.exports = { resolveEvidenceKey, QualityConfigError, loadQualityConfig, resolveTrustedPolicy };

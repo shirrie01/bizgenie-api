@@ -4,11 +4,11 @@ const { createQualityService } = require('../src/quality/service');
 const { loadQualityConfig, resolveTrustedPolicy, QualityConfigError } = require('../src/quality/policyConfig');
 const { InMemoryQualityRepository } = require('../src/quality/repository');
 const { CRITERIA, policyTemplate, policyDigest, subjectFingerprint, evidenceDigest: rawDigest, evaluate: rawEvaluate, isPublicationEligible: rawEligible } = Q;
-const TEST_KEY = 'unit-test-evidence-key-0123456789abcdef'; // test-only HMAC key
-const evaluate = (i) => rawEvaluate(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, ...i } : i); const isPublicationEligible = (i) => rawEligible(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, ...i } : i); const evidenceDigest = (c, e, fp) => rawDigest(c, e, fp, TEST_KEY);
+const TEST_KEY = 'uT-evK3y-q8Zp-m2Wx-c7Lr-h5Bd-n9Fs-j4'; // test-only HMAC key
+const evaluate = (i) => rawEvaluate(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, binding: BINDING, ...i } : i); const isPublicationEligible = (i) => rawEligible(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, binding: BINDING, ...i } : i); const evidenceDigest = (c, e, fp) => rawDigest(c, e, fp, TEST_KEY, BINDING);
 const SUBJECT = { content_kind: 'video', asset_version_id: 'asset-v1', asset_sha256: 'a'.repeat(64), campaign_brief_id: 'brief-1', brand_brain_version: '7', provider: 'fixture-provider', model: 'fixture-model' };
 const SCOPE = { tenant_id: 'tenant_a', project_id: 'project_a', brand_id: 'brand_a', campaign_id: '11111111-1111-4111-8111-111111111111', content_item_id: '22222222-2222-4222-8222-222222222222', variant_id: '33333333-3333-4333-8333-333333333333' };
-const REVISION = '44444444-4444-4444-8444-444444444444';
+const REVISION = '44444444-4444-4444-8444-444444444444'; const BINDING = Q.scopeBinding(SCOPE, REVISION); // evidence is signed for this scope + revision
 const policy = () => { const p = policyTemplate(); p.version = 'policy-v1'; p.approved_by_ref = 'founder-approval-1'; for (const c of CRITERIA) p.criteria[c].min_score = 8; return p; };
 const identity = (kind) => (kind === 'human' ? { kind, id: 'reviewer-1', role: 'brand_reviewer' } : kind === 'model' ? { kind, id: 'judge-1', model_id: 'fixture-judge-1' } : { kind, id: 'checker-1', checker_version: '1.0.0' });
 const evidence = (pol, over = {}) => Object.fromEntries(CRITERIA.map((c) => { const e = { verdict: 'pass', score: 9, evaluator: identity(pol.criteria[c].allowed_evaluators[0]), basis_ref: `ev-${c}`, subject_fingerprint: subjectFingerprint(SUBJECT), ...(over[c] || {}) }; e.evidence_digest = evidenceDigest(c, e, e.subject_fingerprint); return [c, e]; }));

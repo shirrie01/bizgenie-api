@@ -3,7 +3,7 @@
 // ADVISORY ONLY in this sprint: every result carries blocks:false. Nothing here can stop a publication; the customer-facing output is the per-criterion results and reasons (no hidden score, no aggregate).
 // Policy version and digest come from server configuration; the evidence cannot supply or alter the policy. Enabled with a missing, invalid or edited policy fails closed at construction.
 const { randomUUID } = require('node:crypto');
-const { CRITERIA, evaluate, subjectFingerprint, sha, validEvaluatorIdentity } = require('./creativeAcceptance');
+const { CRITERIA, evaluate, subjectFingerprint, sha, validEvaluatorIdentity, snapshotEvidence, scopeBinding } = require('./creativeAcceptance');
 const { loadQualityConfig, resolveTrustedPolicy, resolveEvidenceKey } = require('./policyConfig');
 const { SCOPE_KEYS } = require('./repository');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; const TEXT = /^[A-Za-z0-9_.:-]{1,120}$/;
@@ -23,11 +23,12 @@ function evidenceBounded(evidence) {
 }
 const refused = (code) => ({ advisory: true, blocks: false, eligible: false, recorded: false, reasons: [code], criteria: [] });
 // M-B2: only closed or pattern-bounded values are stored; anything else becomes null, so the immutable table never holds caller-sized text.
+// INFO-4: the claimed evaluator identity (and verdict/score/basis_ref) is reported only for criteria whose evidence passed the integrity check.
 function criteriaFrom(result, evidence) {
   const split = (r) => { const i = r.indexOf(':'); return i < 0 ? [r, null] : [r.slice(0, i), r.slice(i + 1)]; };
   return CRITERIA.map((c) => {
     const status = result.passed.includes(c) ? 'passed' : result.hard_fails.includes(c) ? 'hard_fail' : 'unverified';
-    const e = evidence && evidence[c];
+    const e = evidence && result.attested.includes(c) ? evidence[c] : null;
     return { criterion: c, status, reasons: result.reasons.map(split).filter(([, crit]) => crit === c).map(([code]) => code),
       evaluator: e && validEvaluatorIdentity(e.evaluator) ? { ...e.evaluator } : null, verdict: e && VERDICTS.includes(e.verdict) ? e.verdict : null,
       score: e && validScore(e.score) ? e.score : null, basis_ref: e && typeof e.basis_ref === 'string' && TEXT.test(e.basis_ref) ? e.basis_ref : null };
@@ -45,12 +46,16 @@ function createQualityService({ env = process.env, policy, repository, evidenceK
     describe: () => ({ policy_version: trusted.version, policy_sha256: trusted.policy_sha256, mode: 'advisory', blocking_authorisation_ref: config.blocking_authorisation_ref }),
     async assess({ scope, revision_id, subject, evidence } = {}) {
       if (!validScope(scope) || !UUID.test(revision_id || '')) return refused('SCOPE_INVALID');
-      if (!evidenceBounded(evidence)) return refused('EVIDENCE_OVERSIZE');
+      const snap = snapshotEvidence(evidence); // read the caller's object exactly once; everything below uses this frozen copy
+      if (!snap) return refused('EVIDENCE_INVALID');
+      if (!evidenceBounded(snap)) return refused('EVIDENCE_OVERSIZE');
       let fp; try { fp = subjectFingerprint(subject); } catch { return refused('QUALITY_SUBJECT_INVALID'); }
-      const result = evaluate({ subject, evidence, policy: frozen, trusted, requireEvaluatorIdentity: true, evidenceKey: key });
-      const criteria = criteriaFrom(result, evidence);
+      const result = evaluate({ subject, evidence: snap, policy: frozen, trusted, requireEvaluatorIdentity: true, evidenceKey: key, binding: scopeBinding(scope, revision_id) });
+      const criteria = criteriaFrom(result, snap);
       const out = { advisory: true, blocks: false, eligible: result.eligible, requires_customer_review: true, recorded: false, reasons: result.reasons, criteria, policy_version: trusted.version, subject_fingerprint: fp };
       if (!result.record_sha256) return out; // policy refused: nothing is recorded
+      // MINOR-2: only fully attested evidence is persisted (every supplied criterion passed the HMAC check). Unattested or failed-integrity attempts never consume the per-revision cap, so a flood of garbage cannot make a real assessment unrecordable.
+      if (CRITERIA.some((c) => snap[c] && !result.attested.includes(c))) return { ...out, eligible: false, reasons: [...out.reasons, 'EVIDENCE_NOT_ATTESTED_NOT_RECORDED'] };
       const body = { ...Object.fromEntries(SCOPE_KEYS.map((k) => [k, scope[k]])), revision_id, subject_fingerprint: fp, policy_version: trusted.version, policy_sha256: trusted.policy_sha256, criteria };
       let stored; try { stored = await repository.insert({ record_id: newId(), ...body, record_sha256: sha(body), created_at: clock().toISOString() }); } catch (e) { if (e && e.message === 'QUALITY_RECORD_LIMIT') return { ...out, eligible: false, reasons: [...out.reasons, 'QUALITY_RECORD_LIMIT'] }; throw e; }
       return { ...out, recorded: true, record_id: stored.record_id, record_sha256: stored.record_sha256 };

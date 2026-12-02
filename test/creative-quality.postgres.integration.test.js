@@ -53,4 +53,10 @@ suite('creative_quality_records — real disposable PostgreSQL', () => {
     const first = (await repo.listByRevision(SCOPE(), REV))[0]; assert.equal((await small.insert(record({ record_sha256: first.record_sha256 }))).record_id, first.record_id);
   });
   it('matches the in-memory repository contract', async () => { const m = new InMemoryQualityRepository(); const r = record({ record_sha256: '9'.repeat(64) }); const a = await m.insert(r); assert.equal((await m.insert({ ...r, record_id: randomUUID() })).record_id, a.record_id); });
+  it('INFO-5: the per-revision cap holds under concurrent inserts (advisory lock), not just sequentially', async () => {
+    const have = (await repo.listByRevision(SCOPE(), REV)).length; const capped = new PostgresQualityRepository({ pool: runtime, maxPerRevision: have + 5 });
+    const res = await Promise.allSettled(Array.from({ length: 24 }, (_, i) => capped.insert(record({ record_sha256: (i.toString(16).padStart(2, '0') + 'c').repeat(22).slice(0, 64) }))));
+    assert.equal(res.filter((r) => r.status === 'fulfilled').length, 5); assert.ok(res.filter((r) => r.status === 'rejected').every((r) => /QUALITY_RECORD_LIMIT/.test(r.reason.message)));
+    assert.equal((await repo.listByRevision(SCOPE(), REV)).length, have + 5);
+  });
 });

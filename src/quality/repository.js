@@ -19,13 +19,24 @@ const fromRow = (row) => ({ ...row, created_at: row.created_at instanceof Date ?
 class PostgresQualityRepository {
   constructor({ pool, maxPerRevision = MAX_RECORDS_PER_REVISION } = {}) { this.max = maxPerRevision; if (!pool || typeof pool.query !== 'function') throw new TypeError('QUALITY_POOL_REQUIRED'); this.pool = pool; }
   async insert(r) {
+    // INFO-5: the cap is count-then-insert, so concurrent inserts would overshoot at READ COMMITTED. With a real pool the insert runs in a transaction that first takes a per-(tenant,revision) advisory lock;
+    // the second writer then waits, and its insert statement (new snapshot) sees the first writer's committed row. A pool without connect() (test doubles) falls back to the single statement.
+    if (typeof this.pool.connect !== 'function') return this._insert(this.pool, r);
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query('select pg_advisory_xact_lock(hashtextextended($1::text, 0))', [`quality-cap|${r.tenant_id}|${r.revision_id}`]);
+      const out = await this._insert(client, r); await client.query('commit'); return out;
+    } catch (e) { try { await client.query('rollback'); } catch { /* connection already unusable */ } throw e; } finally { client.release(); }
+  }
+  async _insert(db, r) {
     const cols = [...SCOPE_KEYS, 'revision_id', 'record_id', 'subject_fingerprint', 'policy_version', 'policy_sha256', 'criteria', 'record_sha256', 'created_at'];
     const cast = { campaign_id: '::uuid', content_item_id: '::uuid', variant_id: '::uuid', revision_id: '::uuid', record_id: '::uuid', criteria: '::jsonb', created_at: '::timestamptz' };
     const vals = [...scopeOf(r), r.revision_id, r.record_id, r.subject_fingerprint, r.policy_version, r.policy_sha256, JSON.stringify(r.criteria), r.record_sha256, r.created_at];
     const n = vals.length; const scopeSql = SCOPE_KEYS.map((k, i) => `${k}=$${i + 1}${cast[k] || ''}`).join(' and ');
-    const ins = await this.pool.query(`insert into public.creative_quality_records(${cols.join(',')}) select ${cols.map((c, i) => `$${i + 1}${cast[c] || ''}`).join(',')} where (select count(*) from public.creative_quality_records where revision_id=$${SCOPE_KEYS.length + 1}::uuid and ${scopeSql}) < $${n + 1} on conflict(revision_id,record_sha256) do nothing returning *`, [...vals, this.max]);
+    const ins = await db.query(`insert into public.creative_quality_records(${cols.join(',')}) select ${cols.map((c, i) => `$${i + 1}${cast[c] || ''}`).join(',')} where (select count(*) from public.creative_quality_records where revision_id=$${SCOPE_KEYS.length + 1}::uuid and ${scopeSql}) < $${n + 1} on conflict(revision_id,record_sha256) do nothing returning *`, [...vals, this.max]);
     if (ins.rows[0]) return fromRow(ins.rows[0]);
-    const ex = await this.pool.query(`select * from public.creative_quality_records where revision_id=$1 and record_sha256=$2 and ${SCOPE_KEYS.map((k, i) => `${k}=$${i + 3}`).join(' and ')}`, [r.revision_id, r.record_sha256, ...scopeOf(r)]);
+    const ex = await db.query(`select * from public.creative_quality_records where revision_id=$1 and record_sha256=$2 and ${SCOPE_KEYS.map((k, i) => `${k}=$${i + 3}`).join(' and ')}`, [r.revision_id, r.record_sha256, ...scopeOf(r)]);
     if (ex.rows[0]) return fromRow(ex.rows[0]);
     throw new Error('QUALITY_RECORD_LIMIT');
   }
