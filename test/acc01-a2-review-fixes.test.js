@@ -28,7 +28,7 @@ test('M2: verifyMp4Structure accepts real ffmpeg output (faststart and plain) an
 test('M2: trailing bytes, extra or unknown boxes, uuid boxes, duplicates, bad order, sizes outside the file and truncation are all refused', { skip: !have }, () => {
   const good = fs.readFileSync(media().sourcePath); assert.equal(verifyMp4Structure(good), true);
   const bad = {
-    trailingByte: Buffer.concat([good, Buffer.from([0])]), trailingHtml: Buffer.concat([good, Buffer.from('<script>alert(1)</script>PK\x03\x04')]), 
+    trailingByte: Buffer.concat([good, Buffer.from([0])]), trailingHtml: Buffer.concat([good, Buffer.from('<script>alert(1)</script>PK\x03\x04')]),
     uuidBox: Buffer.concat([good, box('uuid', Buffer.alloc(2 * 1024 * 1024))]), unknownBox: synth(ftyp(), box('moov'), box('zzzz', Buffer.alloc(8)), box('mdat', Buffer.alloc(16))),
     twoMoov: synth(ftyp(), box('moov'), box('moov'), box('mdat', Buffer.alloc(16))), twoMdat: synth(ftyp(), box('moov'), box('mdat', Buffer.alloc(16)), box('mdat', Buffer.alloc(16))), noMoov: synth(ftyp(), box('mdat', Buffer.alloc(32))), noMdat: synth(ftyp(), box('moov'), box('free', Buffer.alloc(32))),
     notFirstFtyp: synth(box('moov'), ftyp(), box('mdat', Buffer.alloc(16))), truncated: good.subarray(0, good.length - 7), tiny: Buffer.alloc(10), notBuffer: 'x',
