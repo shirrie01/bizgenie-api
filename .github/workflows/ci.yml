@@ -161,6 +161,11 @@ jobs:
           # The tools and rules themselves, independent of namespaces (isolated staging mode). This one must pass.
           docker run --rm --env VIDEO_INSPECTION_ISOLATION=local "$DOCKER_IMAGE" node scripts/staging/toolchain-selftest.js || exit 1
 
+      - name: Production image - hybrid compositor (incl. hero packshot) on the pinned ffmpeg 5.1.x and the installed font
+        shell: bash
+        run: |
+          docker run --rm "$DOCKER_IMAGE" sh -c 'ls -l /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf && ffmpeg -hide_banner -filters | grep -E " (drawtext|overlay|fade|scale|concat|drawbox) " && ffmpeg -hide_banner -encoders | grep -E " libx264 " && node --test test/ffmpeg-hybrid-compositor.test.js test/fonzo-compose-rehearsal.test.js'
+
       - name: Production image - what the hardened (bubblewrap) isolation needs from its runtime (informational)
         shell: bash
         run: |
