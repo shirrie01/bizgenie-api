@@ -22,6 +22,6 @@ alter table public.customer_media_intakes
 alter table public.customer_media_intakes add constraint customer_media_intakes_rights_ext_chk check(
  (people_present is not true or consent_ref is not null)
  and (rights_basis is distinct from 'licensed' or licence_ref is not null)
- and (rights_basis is distinct from 'reference_only' or use_scope = 'reference_only')
+ and (rights_basis is distinct from 'reference_only' or use_scope is not distinct from 'reference_only')
  and ((use_scope is distinct from 'reference_only' and rights_basis is distinct from 'reference_only') or retention_class is distinct from 'brand'));
 commit;
