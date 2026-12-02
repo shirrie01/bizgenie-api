@@ -17,5 +17,11 @@ Each lane exports `createXService(deps) -> service | null` (null when its flag i
 Endpoints are documented as JSON files under `docs/contracts/acc-01/` by the API lane that owns them; WEB consumes only those files. No result computed in the browser is shown as server-verified.
 ## C9 Migrations
 Draft SQL only, in the lane's reserved range; every migration ships RLS and cross-tenant denial tests on disposable PostgreSQL 17 and a rollback note (no down migration); the captain fixes ordering. **No migration is applied anywhere.**
+### Captain amendments after Sweep 2 (integration head 5c39e5dc)
+- **C1 additions (lane A/A-2):** `buildArgs` also takes `writable`, `dirs`, `chdir`; `run` also takes `limits.processes` (opt-in `prlimit --nproc`) and `watch: { dir, maxBytes, maxEntries, intervalMs }` (polling kill on output growth); `HOST_REQUIREMENTS` is exported and is the checklist for the runtime approval packet (A-01). Setup-failure classification is a single short leading `bwrap:`/`prlimit:` line with non-zero exit; full spoof-proofing needs `--json-status-fd` and is deferred. No seccomp filter is passed (deferred; golden argv would change).
+- **Sandbox ports:** `src/reference-studio/sandboxPort.js` and `src/media/stillSandboxPort.js` remain the single seams. They re-export the compositor primitives, which are themselves built on the C1 helper, so no behavioural swap is needed; a future direct C1 swap must keep the golden-args test byte-identical.
+- **C9 migrations:** B `20261204090000_create_creative_quality_records.sql`, C `20261205090000_extend_customer_media_intakes.sql`: distinct ranges, chain rehearsed on PG16 (41 migrations, ok); PG17 rehearsal outstanding; not applied anywhere.
+- **CI:** `ci.yml` runs `REQUIRE_REAL_SANDBOX=1 node --test test/hardened-sandbox-real.test.js` as a gate (captain-owned edit).
+
 ## 10. Unresolved contracts (default-off until the founder decides)
 Quality thresholds and Amendment B; evaluator authority roster; commercial CTA types; retention values and reference size cap; platform list (X); audio/narration/music providers and licences; quote class names and credit prices; the 20-to-18 crosswalk register rows.
