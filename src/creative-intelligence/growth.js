@@ -25,4 +25,12 @@ class GrowthReadModel{
   },{readOnly:true});
  }
 }
-module.exports={GrowthReadModel};
+function createGrowthReadModel(deps = {}) {
+  if (deps.enabled !== true) return null;
+  if (typeof deps.billingRepository?.withTransaction !== 'function') {
+    throw new TypeError('GrowthReadModel requires its existing scoped service dependencies');
+  }
+  return new GrowthReadModel(deps);
+}
+
+module.exports={createGrowthReadModel,GrowthReadModel};
