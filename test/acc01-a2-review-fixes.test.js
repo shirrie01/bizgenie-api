@@ -95,8 +95,12 @@ test('m2: every auxiliary input forces its demuxer and whitelist (image2 + codec
   const planJ = validateStoryboard(board({ product_image: m.jpg }), profile(), { allowVoiceover: false }); assert.match(buildFfmpegArgs(planJ, { source: '/in/s.mp4', image: '/in/card.jpg', captions: ['/in/c0.txt'], output: '/out/o.mp4' }, { fontFile: '/in/f.ttf' }).join(' '), /-f image2 -c:v mjpeg -loop 1/);
   const wav = path.join(tmp, 'v.wav'); ff('-f', 'lavfi', '-i', 'sine=frequency=440:duration=4', wav); const planA = validateStoryboard(board({ voiceover: fs.readFileSync(wav) }), profile(), { allowVoiceover: true });
   assert.match(buildFfmpegArgs(planA, { source: '/in/s.mp4', audio: '/in/voice.wav', captions: ['/in/c0.txt'], output: '/out/o.mp4' }, { fontFile: '/in/f.ttf' }).join(' '), /-format_whitelist wav -f wav -i \/in\/voice\.wav/);
-  const out = await local({ allowVoiceover: true }).compose({ source: m.source, storyboard: board({ product_image: m.jpg, product_position: 'top_right', voiceover: fs.readFileSync(wav) }), profile: profile() }); assert.ok(out.length > 1024, 'jpg card + wav voiceover compose with the forced demuxers');
-  const outPng = await local().compose({ source: m.source, storyboard: board({ product_image: m.png }), profile: profile() }); assert.ok(outPng.length > 1024);
+  // Each variant is composed separately; on failure the produced file is probed so the failing property is visible in the assertion message.
+  const keep = path.join(tmp, 'kept-' + Math.random().toString(36).slice(2) + '.mp4'); const spy = tool('ffmpeg-spy', `/usr/bin/ffmpeg "$@"; rc=$?; for a; do last=$a; done; cp "$last" ${keep} 2>/dev/null; exit $rc`);
+  const attempt = async (label, sbd, o = {}) => { try { return await local({ ffmpeg: spy, ...o }).compose({ source: m.source, storyboard: sbd, profile: profile() }); } catch (e) { let info = 'no output kept'; try { info = execFileSync('/usr/bin/ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', keep]).toString().replace(/\s+/g, ' '); } catch { /* none */ } assert.fail(`${label}: ${e.code} ${info}`); } };
+  assert.ok((await attempt('jpg card', board({ product_image: m.jpg, product_position: 'top_right' }))).length > 1024);
+  assert.ok((await attempt('wav voiceover', board({ voiceover: fs.readFileSync(wav) }), { allowVoiceover: true })).length > 1024);
+  assert.ok((await attempt('png card', board({ product_image: m.png }))).length > 1024);
 });
 
 // ---- m3 ----
