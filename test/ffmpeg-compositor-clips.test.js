@@ -43,7 +43,7 @@ test('compose(): clips replace source; a separate source alongside clips is refu
 });
 test('filter graph: one -i per referenced clip with the full demuxer/protocol hardening, each shot trims its own input, auxiliary inputs follow the clips, argv is unchanged without clips', () => {
   const p = profile(); const clips = [clip('red'), clip('green'), clip('blue')];
-  const plan = validateStoryboard({ clips, shots: shots3, product_image: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]) }, p, { allowVoiceover: false });
+  const plan = validateStoryboard({ clips, shots: shots3, product_image: (() => { const h = Buffer.alloc(32); h.writeUInt32BE(13, 0); h.write('IHDR', 4, 'ascii'); h.writeUInt32BE(16, 8); h.writeUInt32BE(16, 12); h[16] = 8; h[17] = 6; return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), h]); })() }, p, { allowVoiceover: false });
   const files = { clips: ['/in/clip-0.mp4', '/in/clip-1.mp4', '/in/clip-2.mp4'], image: '/in/card.png', captions: [], output: '/out/output.mp4' }; const args = buildFfmpegArgs(plan, files, { fontFile: '/in/font.ttf' }); const j = args.join(' ');
   assert.equal(args.filter((x) => x === '-i').length, 4); for (const i of [0, 1, 2]) assert.ok(j.includes(`-protocol_whitelist file -format_whitelist mov -enable_drefs 0 -use_absolute_path 0 -i /in/clip-${i}.mp4`), String(i));
   assert.match(j, /\[2:v\]trim=start=0\.000:end=1\.500/); assert.match(j, /\[0:v\]trim=start=1\.000:end=2\.500/); assert.match(j, /\[1:v\]trim=start=3\.000:end=4\.500/); assert.match(j, /-loop 1 -t 4\.500 -i \/in\/card\.png/); assert.match(j, /\[3:v\]scale=/, 'product card is input 3 after three clips');
@@ -71,7 +71,7 @@ test('captions, accent bar and aspect ratios still work with several clips', { s
     const out = await local().compose({ storyboard: { clips, shots: [{ start: 0, end: 2, clip: 1 }, { start: 0, end: 2, clip: 0 }], captions: [{ text: 'Scene swap', start: 0.2, end: 3.5 }], accent_color: '#FFFFFF' }, profile: profile(ratio, 4) }); assert.equal(out.toString('ascii', 4, 8), 'ftyp'); }
 });
 test('a clip too short for its shot window fails closed (no partial output returned)', { skip: !have }, async () => {
-  await assert.rejects(local().compose({ storyboard: { clips: [clip('red', { seconds: 2 })], shots: [{ start: 5, end: 7, clip: 0 }, { start: 0, end: 1, clip: 0 }, { start: 0, end: 1, clip: 0 }] }, profile: profile('9:16', 4) }), (e) => ['COMPOSITION_FAILED', 'COMPOSITION_OUTPUT_INVALID'].includes(e.code));
+  await assert.rejects(local().compose({ storyboard: { clips: [clip('red', { seconds: 2 })], shots: [{ start: 0, end: 1, clip: 0 }, { start: 1, end: 2, clip: 0 }, { start: 5, end: 7, clip: 0 }] }, profile: profile('9:16', 4) }), (e) => ['COMPOSITION_FAILED', 'COMPOSITION_OUTPUT_INVALID'].includes(e.code));
 });
 const sandboxUsable = have && fs.existsSync('/usr/bin/bwrap') && spawnSync('/usr/bin/bwrap', ['--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--', '/usr/bin/true'], { stdio: 'ignore' }).status === 0;
 test('bubblewrap mode (runs only where the sandbox is usable, e.g. hosted CI): clips are read-only inputs and each shot still comes from its own clip', { skip: !sandboxUsable }, async () => {
