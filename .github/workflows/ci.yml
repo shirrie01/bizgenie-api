@@ -73,6 +73,9 @@ jobs:
       - name: Run automated tests
         run: npm test
 
+      - name: Real bubblewrap behaviour (fails if the sandbox is unusable on this runner)
+        run: REQUIRE_REAL_SANDBOX=1 node --test test/hardened-sandbox-real.test.js
+
       - name: Run real PostgreSQL billing adversarial tests
         run: npm run test:billing:postgres
 
