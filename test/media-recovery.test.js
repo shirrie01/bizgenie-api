@@ -13,7 +13,7 @@ async function referenceFlow(kind, { jobBrand = "brand_a", requestBrand = "brand
   const repository = new InMemoryMediaAssetRepository();
   await repository.create({ asset_id: assetId, tenant_id: "tenant_a", project_id: "project_a", brand_id: "brand_a", source_kind: "reference", media_kind: "image",
     storage_bucket: "private-test-media", storage_key: objectKey({ tenantId: "tenant_a", projectId: "project_a", mediaKind: "image", assetId, extension: "png" }), mime_type: "image/png",
-    allowed_uses: ["image.generate.reference", "video.generate.reference", "campaign.preview"], status: "active", created_at: NOW, ...assetPatch });
+    allowed_uses: ["image.generate.reference", "video.generate.reference", "campaign.preview"], status: "active", internal_release_path: "platform_reference_ingest", created_at: NOW, ...assetPatch });
   const state = { loaded: [], downloads: 0, providerCompletions: 0 };
   const realLoader = new RightsAwareMediaReferenceLoader({ repository,
     storage: { async download() { state.downloads++; return Buffer.from("fixture image bytes, not a real provider call"); } }, delivery: kind === "image" ? "bytes" : "gcs" });

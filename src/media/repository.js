@@ -1,4 +1,5 @@
 const { MediaAssetUnavailableError, MediaConfigurationError, MediaPersistenceError } = require("./errors");
+const { decideRelease, decideNoIntakeRelease, releaseSql, displayableSql, expiredSql, GENERATE_REFERENCE_RIGHTS } = require("../reference-studio/referenceGuard");
 const { MediaAssetSchema } = require("./schema");
 
 function copy(value) {
@@ -40,11 +41,53 @@ class InMemoryMediaAssetRepository extends MediaAssetRepository {
     return copy(asset);
   }
 
-  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image" }) {
+  // Optional C5 intake facts for the in-memory double (asset_id -> customer_media_intakes row). Production reads the table in SQL.
+  setIntake(assetId, intake) { (this.intakes ||= new Map()).set(assetId, { ...intake }); }
+
+  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image", now = new Date() }) {
     const asset = await this.findOwned({ assetId, tenantId, projectId });
     if (!asset || asset.media_kind !== mediaKind || !asset.allowed_uses.includes(requiredRight)) return null;
+    if (!this.releasable(asset, requiredRight, now)) return null;
     if (asset.source_kind === "reference" && (!brandId || asset.brand_id !== brandId)) return null;
     return asset;
+  }
+
+  // C-4: provider release for one asset. With an intake row the C5 guard decides; WITHOUT one (generated assets, customerReferenceImageService)
+  // the asset must be platform-generated or flagged by an approved internal path when a generate right is requested (fail closed).
+  releasable(asset, requiredRight, now) {
+    const intake = this.intakes?.get(asset.asset_id);
+    return intake
+      ? decideRelease({ asset: intake, destination: { kind: "generation_provider", tenant_id: asset.tenant_id }, now }).allowed
+      : decideNoIntakeRelease({ asset, requiredRight }).allowed;
+  }
+
+  // C-4: customer display state. Same predicate as the release guard (tenant_member destination): revoked/non-ready/unknown rows are excluded,
+  // an expired row is returned with expired: true.
+  displayState(asset, now) {
+    const intake = this.intakes?.get(asset.asset_id);
+    if (!intake) return { expired: false };
+    const d = decideRelease({ asset: intake, destination: { kind: "tenant_member", tenant_id: asset.tenant_id }, now });
+    return d.allowed ? { expired: false } : d.reason === "ASSET_EXPIRED" ? { expired: true } : null;
+  }
+
+  // Preview delivery: an expired (or revoked / non-ready) reference is never previewable. Null = denied (same as not found).
+  async findForPreview({ assetId, tenantId, projectId, now = new Date() }) {
+    const asset = await this.findOwned({ assetId, tenantId, projectId });
+    const state = asset && this.displayState(asset, now);
+    return state && !state.expired ? asset : null;
+  }
+
+  // usage 'display': customer listing, expired rows flagged. usage 'provider': only assets releasable to a generation provider for requiredRight.
+  async listReferences({ tenantId, projectId, brandId, usage = "display", requiredRight = "image.generate.reference", now = new Date() }) {
+    if (!["display", "provider"].includes(usage)) throw new TypeError("Unknown listing usage");
+    const out = [];
+    for (const asset of [...this.assets.values()].sort((a, b) => (a.asset_id < b.asset_id ? -1 : 1))) {
+      if (asset.tenant_id !== tenantId || asset.project_id !== projectId || asset.status !== "active" || asset.source_kind !== "reference" || asset.brand_id !== brandId) continue;
+      if (usage === "provider") { if (asset.allowed_uses.includes(requiredRight) && this.releasable(asset, requiredRight, now)) out.push({ ...copy(asset), expired: false }); continue; }
+      const state = this.displayState(asset, now);
+      if (state) out.push({ ...copy(asset), expired: state.expired });
+    }
+    return out;
   }
 }
 
@@ -99,12 +142,14 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
     const asset = MediaAssetSchema.parse(value);
     if (asset.source_kind === "reference" && !asset.brand_id) throw new MediaPersistenceError();
     try {
+      // C-4: internal_release_path is written only when supplied, so code can ship before the (DRAFT) migration for every other asset.
+      const flagged = asset.internal_release_path !== undefined;
       const result = await this.pool.query(
         `INSERT INTO public.media_assets
           (asset_id, tenant_id, project_id, brand_id, generation_job_id, generation_id,
            source_kind, media_kind, storage_bucket, storage_key, mime_type,
-           width, height, duration_seconds, byte_size, allowed_uses, status, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+           width, height, duration_seconds, byte_size, allowed_uses, status, created_at${flagged ? ", internal_release_path" : ""})
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18${flagged ? ",$19" : ""})
          RETURNING *`,
         [asset.asset_id, asset.tenant_id, asset.project_id,
           asset.brand_id || null, asset.generation_job_id || null, asset.generation_id || null,
@@ -112,7 +157,7 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
           asset.storage_key, asset.mime_type, asset.width || null,
           asset.height || null, asset.duration_seconds || null,
           asset.byte_size || null, asset.allowed_uses, asset.status,
-          asset.created_at]
+          asset.created_at, ...(flagged ? [asset.internal_release_path] : [])]
       );
       return this.toAsset(result.rows[0]);
     } catch (_error) {
@@ -139,16 +184,56 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
     }
   }
 
-  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image" }) {
+  async findAuthorizedReference({ assetId, tenantId, projectId, brandId, requiredRight, mediaKind = "image", now = new Date() }) {
     try {
+      // C5 (M-C1): defence in depth. Even if allowed_uses still advertises a generate right, an intake that is reference-only, expired,
+      // consent-less or not ready is never released. C-4: no intake row releases a generate right only for platform-generated assets or an
+      // approved internal path (releaseSql). Denial is indistinguishable from "not found" (null -> MediaAssetUnavailableError).
       const result = await this.pool.query(
-        `SELECT * FROM public.media_assets
-          WHERE asset_id = $1 AND tenant_id = $2 AND project_id = $3
-            AND media_kind = $4 AND status = 'active' AND $5 = ANY(allowed_uses)
-            AND (source_kind = 'generated' OR (source_kind = 'reference' AND brand_id = $6))`,
-        [assetId, tenantId, projectId, mediaKind, requiredRight, brandId || null]
+        `SELECT a.* FROM public.media_assets a
+          LEFT JOIN public.customer_media_intakes i ON i.asset_id = a.asset_id AND i.tenant_id = a.tenant_id
+          WHERE a.asset_id = $1 AND a.tenant_id = $2 AND a.project_id = $3
+            AND a.media_kind = $4 AND a.status = 'active' AND $5 = ANY(a.allowed_uses)
+            AND (a.source_kind = 'generated' OR (a.source_kind = 'reference' AND a.brand_id = $6))
+            AND ${releaseSql("a", "i", "$7", "$5")}`,
+        [assetId, tenantId, projectId, mediaKind, requiredRight, brandId || null, now]
       );
       return result.rows[0] ? this.toAsset(result.rows[0]) : null;
+    } catch (_error) {
+      throw new MediaPersistenceError();
+    }
+  }
+
+  // C-4: preview delivery lookup. Same predicate as the release guard (tenant_member destination) incl. the strict expiry instant.
+  async findForPreview({ assetId, tenantId, projectId, now = new Date() }) {
+    try {
+      const result = await this.pool.query(
+        `SELECT a.* FROM public.media_assets a
+          LEFT JOIN public.customer_media_intakes i ON i.asset_id = a.asset_id AND i.tenant_id = a.tenant_id
+          WHERE a.asset_id = $1 AND a.tenant_id = $2 AND a.project_id = $3 AND a.status = 'active'
+            AND ${displayableSql("i")} AND NOT ${expiredSql("to_jsonb(i)->>'expires_at'", "$4")}`,
+        [assetId, tenantId, projectId, now]
+      );
+      return result.rows[0] ? this.toAsset(result.rows[0]) : null;
+    } catch (_error) {
+      throw new MediaPersistenceError();
+    }
+  }
+
+  async listReferences({ tenantId, projectId, brandId, usage = "display", requiredRight = "image.generate.reference", now = new Date() }) {
+    if (!["display", "provider"].includes(usage)) throw new TypeError("Unknown listing usage");
+    if (usage === "provider" && !GENERATE_REFERENCE_RIGHTS.includes(requiredRight)) return [];
+    try {
+      const provider = usage === "provider";
+      const result = await this.pool.query(
+        `SELECT a.*, ${expiredSql("to_jsonb(i)->>'expires_at'", "$4")} AS expired FROM public.media_assets a
+          LEFT JOIN public.customer_media_intakes i ON i.asset_id = a.asset_id AND i.tenant_id = a.tenant_id
+          WHERE a.tenant_id = $1 AND a.project_id = $2 AND a.brand_id = $3 AND a.source_kind = 'reference' AND a.status = 'active'
+            AND ${provider ? `$5 = ANY(a.allowed_uses) AND ${releaseSql("a", "i", "$4", "$5")}` : `$5::text IS NULL AND ${displayableSql("i")}`}
+          ORDER BY a.asset_id`,
+        [tenantId, projectId, brandId, now, provider ? requiredRight : null]
+      );
+      return result.rows.map((row) => ({ ...this.toAsset(row), expired: row.expired === true }));
     } catch (_error) {
       throw new MediaPersistenceError();
     }
@@ -174,6 +259,7 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
       ...(row.byte_size ? { byte_size: Number(row.byte_size) } : {}),
       allowed_uses: row.allowed_uses || [],
       status: row.status,
+      ...(row.internal_release_path ? { internal_release_path: row.internal_release_path } : {}),
       created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     });
   }

@@ -1,5 +1,6 @@
 // Isolated local byte inspection. Not wired into routes, profile registration or approval.
 const { spawn } = require("node:child_process");
+const { mkdtempExact, writeFileExact } = require('./exactFs');
 const { createHash } = require("node:crypto");
 const { mkdtemp, writeFile, chmod, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
@@ -7,6 +8,7 @@ const path = require("node:path");
 const toolchain = require("../../runtime/video-inspection-toolchain.v1.json");
 const candidate = require("../../docs/media/contracts/instagram-feed-video-preview.v1.proposed.json");
 const { limits, prlimitArgs } = require("./inspectionLimits");
+const { buildArgs } = require("./hardenedSandbox"); // contract C1: argument list only (golden-tested byte-identical); this runner keeps its own result classification
 const MAX_BYTES = limits.input.maxBytes;
 const MAX_OUTPUT = limits.probe.maxOutputBytes;
 const measuredResults = new WeakSet();
@@ -79,11 +81,10 @@ function createVideoInspector({ executable = "/usr/bin/ffprobe", timeoutMs = lim
     try {
       // Snapshot the caller's buffer before any await; mutation cannot change inspected bytes or digest.
       bytes = Buffer.from(bytes);
-      directory = await mkdtemp(path.join(tmpdir(), "bg-video-inspect-"));
+      directory = await mkdtempExact(path.join(tmpdir(), "bg-video-inspect-"), 0o700);
       const filename = path.join(directory, "asset.mp4");
-      await writeFile(filename, bytes, { flag: "wx", mode: 0o600 });
+      await writeFileExact(filename, bytes, isolation === "bubblewrap" ? 0o444 : 0o600);
       // The 0700 parent remains private on the host; the isolated nobody uid gets a readonly bind of this file only.
-      if (isolation === "bubblewrap") await chmod(filename, 0o444);
       if (signal?.aborted) return result("unavailable", "CANCELLED");
       const execution = await new Promise(resolve => {
         let child, chunks = [], length = 0, stopReason, diagnostic = "";
@@ -96,11 +97,7 @@ function createVideoInspector({ executable = "/usr/bin/ffprobe", timeoutMs = lim
             "-protocol_whitelist", "file", "-format_whitelist", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
             "-probesize", String(MAX_BYTES), "-analyzeduration", "5000000", "-i", inputPath,
             "-show_program_version", "-show_format", "-show_streams", "-of", "json"];
-          const command = isolation === "bubblewrap" ? ["/usr/bin/bwrap", "--unshare-all", "--unshare-net", "--unshare-user", "--disable-userns", "--assert-userns-disabled", "--die-with-parent", "--new-session",
-            "--cap-drop", "ALL", "--uid", "65534", "--gid", "65534", "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
-            "--ro-bind", "/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--size", String(limits.common.sandboxTmpfsBytes), "--tmpfs", "/tmp", "--dir", "/input",
-            "--ro-bind", filename, inputPath, "--chdir", "/input", "--clearenv", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C",
-            "--", executable, ...probeArgs] : [executable, ...probeArgs];
+          const command = isolation === "bubblewrap" ? buildArgs({ dirs: ["/input"], binds: [{ host: filename, inner: inputPath }], tmpfsBytes: limits.common.sandboxTmpfsBytes, chdir: "/input", command: [executable, ...probeArgs] }) : [executable, ...probeArgs];
           child = spawn("/usr/bin/prlimit", [...prlimitArgs("probe"), "--", ...command],
             { shell: false, cwd: directory, env: { LANG: "C", LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"] });
           // Read at most a small diagnostic prefix only to distinguish sandbox setup failure; never expose it.
