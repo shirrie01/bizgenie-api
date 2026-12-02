@@ -25,7 +25,7 @@ Columns: **Impl** = source exists; **Test** = automated tests exist; **Merged** 
 | 16 | Evidence-class separation | verified (`performance-evidence`), customer-attested (`measurementRegistry`), simulated; `engagementIntelligence` labels | Y | Y | Y | N | N | **partial** | new class `estimated_suitability`; provenance on pattern insights |
 | 17 | Copyright / originality / consent / privacy / licensing / retention / platform policy | rights attestation and revocation, text originality rule, claims allow-list | partial | Y | Y | N | N | **partial** | likeness/consent, licence metadata, retention schedule, takedown, ToS registry |
 | 18 | Tenant isolation of reference assets | scope tuple + RLS + `assertPrivateSchema`; tests `bg-cl-007-reference-tenant-boundary`, `reference-asset-brand-authority` | Y | Y | Y | N | N | **existing** (new tables **requires verification**) | RLS tests for each new table |
-| 19 | Keep private media out of the public repo | none before this change | N | N/A | N/A | N/A | N/A | **missing** | `test/no-private-media-in-repo.test.js` added in this PR |
+| 19 | Keep private media out of the public repo | none before this change; **in this PR:** `scripts/ci/private-media-scan.js` + `test/no-private-media-in-repo.test.js` (scans the staged index blobs; no directory or extension exemptions; four fixtures pinned by path and SHA-256) | Y (this PR) | Y | N (draft) | N | N | **partial** | does not detect confidential plaintext (section 4.1) |
 | 20 | Private Mission Control record; only metadata on GitHub | Mission Control sheet (private) | Y | n/a | n/a | in operation | n/a | existing | sync by the Mission Control owner |
 
 ## 2. Architecture: one spine, extended
@@ -86,6 +86,8 @@ Not customer-facing and **not a gate**: it calibrates rubrics and prompts. Stora
 | Platform policy | a ToS/API-terms registry per source with review date and permitted uses; ingestion blocked where terms are unverified |
 | Tenant isolation | scope tuple, RLS, per-tenant object prefixes, short-lived signed URLs, no cross-tenant deduplication or shared embeddings in the launch phase, tests for each table |
 | Public-repo leakage | new guard test `test/no-private-media-in-repo.test.js` (media, archive and office file types outside the synthetic-fixture allow-list, and files over 2 MiB, fail the build); private bundles stay in private storage |
+### 4.1 Leak-guard limitations (explicit)
+The guard inspects **staged blobs** (`git ls-files --stage` + `git cat-file`), so a working-tree edit made after `git add` cannot hide or fake a staged leak. It detects media/archive/office types by every name segment and by content signature, files over 2 MiB, symlinks and submodule entries, Git LFS pointers/attributes, large base64 data URIs, private-bundle name patterns, and files that label themselves private. It does **not** detect confidential **plaintext** (pasted transcripts, prices, ledger rows, client names, strategy prose) in ordinary text files, content in other branches, history already pushed, or files the author never stages; the self-label canary only catches files that declare themselves private. Passing the guard is not a confidentiality clearance. Complementary controls: human review of every PR, branch protection and code ownership, the founder's private-handling rules, and secret scanning. Unstaged working-tree changes are intentionally outside the check (they are not part of a commit).
 ## 5. Market Intelligence Radar — authorised discovery and ingestion (design; no scraping)
 **Allowed source classes, in order of build:** (1) the customer's own accounts via official APIs (their metrics are verified evidence for them); (2) first-party BizGenie outcome data under customer consent and contract (aggregated, de-identified); (3) licensed commercial datasets or official programme access under a signed agreement; (4) manually curated operator references with recorded rights, analysed privately. **Not allowed:** scraping or automated collection against platform terms, bypassing access controls, storing third-party media, fabricating competitor metrics. Per-platform access (YouTube, TikTok, Instagram/Facebook, LinkedIn, X) **requires verification of the current official terms, quotas and permitted storage periods before any build**; it is not assumed here.
 **Output:** aggregated pattern records by industry, platform, objective and audience: pattern id, abstract fingerprint features, sample size, observation window, evidence class (`provider_verified`, `customer_attested`, `estimated_suitability`, `simulated`), source and licence, retention, confidence limits. Unavailable competitor metrics are recorded as **unavailable**, never estimated as fact. Insights enter Content DNA, Brand Brain recommendations, Marketing Gym hypotheses and Learning Brain only as customer-visible, labelled recommendations; no hidden scoring and no automated decisions. Cross-customer aggregation needs lawful basis, contractual scope and the minimum cohort size set by policy.
@@ -118,3 +120,28 @@ The immediate founder-use and revenue-launch critical path stays: integration of
 5. Approve the source classes for the Radar (own accounts, licensed datasets, curated references) and confirm that no scraping is ever used.
 6. Decide the retention schedule and the reference-video size cap.
 7. Confirm Canon Amendment B remains the prerequisite for any customer-facing creative score or blocking.
+
+## 11. Capability crosswalk: the 20 audit rows to the 18 existing roadmap requirement rows (proposal; no new requirement IDs)
+The Mission Control register already holds 18 BG-CI roadmap requirement rows. They are private and were **not readable** to this engineer (the connector exposes table samples only), so this crosswalk fixes the **structure** and leaves the register identifiers to be filled by the Mission Control owner. Rules: (1) no new roadmap requirement is created; (2) where this table and the register differ, **the register governs** and this document is corrected; (3) a row in section 1 that has no register row is reported as a gap to the register owner, not added silently.
+Proposed consolidation (20 -> 18): rows **1 + 2** (authorised upload and permitted reference URLs) form one requirement, "Reference ingestion"; rows **3 + 4** (structured creative analysis and Content DNA extraction) form one requirement, "Creative fingerprint and Content DNA extraction". The other 16 rows map one-to-one.
+| Crosswalk # | Section 1 row(s) | Capability | Register row (BG-CI roadmap) |
+|---|---|---|---|
+| X01 | 1, 2 | Reference ingestion (upload and permitted URLs) | to be confirmed by the register owner |
+| X02 | 3, 4 | Creative fingerprint and Content DNA extraction | to be confirmed |
+| X03 | 5 | Original brand-specific treatments | to be confirmed |
+| X04 | 6 | Brand Brain reuse | to be confirmed |
+| X05 | 7 | Customer-visible quality assessment | to be confirmed |
+| X06 | 8 | Hybrid compositor | to be confirmed |
+| X07 | 9 | Marketing Gym / Learning Brain / provider economics | to be confirmed |
+| X08 | 10 | Scene-level inspection | to be confirmed |
+| X09 | 11 | Continuity controls | to be confirmed |
+| X10 | 12 | Targeted repair / selective regeneration | to be confirmed |
+| X11 | 13 | Audio-led storyboards | to be confirmed |
+| X12 | 14 | Private benchmark registry (+ rubrics and calibration) | to be confirmed |
+| X13 | 15 | Authorised social discovery and ingestion | to be confirmed |
+| X14 | 16 | Evidence-class separation | to be confirmed |
+| X15 | 17 | Copyright, originality, consent, privacy, licensing, retention, platform policy | to be confirmed |
+| X16 | 18 | Tenant isolation of reference assets | to be confirmed |
+| X17 | 19 | Keep private media out of the public repository | to be confirmed |
+| X18 | 20 | Private Mission Control record; only metadata on GitHub | to be confirmed |
+Acceptance for this crosswalk: every X-row names exactly one register row or is reported as a register gap; no section 1 requirement is dropped; the launch-critical classification in section 9 is unchanged.

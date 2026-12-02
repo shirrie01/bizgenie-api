@@ -3,7 +3,7 @@
 // The scanner (scripts/ci/private-media-scan.js) has no directory or extension allowances: only four synthetic fixtures, pinned by exact path AND SHA-256. These tests run the real repository and
 // then adversarial attempts in disposable git repositories (disguised names, renamed binaries, symlinks, LFS, embedded data URIs, swapped fixtures, previously allowed directories).
 const assert = require('node:assert/strict'); const { test } = require('node:test'); const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path'); const { execFileSync } = require('node:child_process');
-const { scanRepo, FIXTURES, signature, nameFindings } = require('../scripts/ci/private-media-scan');
+const { scanRepo, FIXTURES, signature, nameFindings, CANARY } = require('../scripts/ci/private-media-scan');
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', ...a], { cwd, stdio: 'pipe' });
 function tmpRepo(files, { links = {} } = {}) { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-leak-')); git(d, 'init', '-q'); for (const [f, c] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), c); } for (const [f, t] of Object.entries(links)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.symlinkSync(t, path.join(d, f)); } git(d, 'add', '-A'); return d; }
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(40)]); const ZIP = Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4]), Buffer.alloc(60)]); const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(60)]); const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), Buffer.alloc(60)]);
@@ -38,4 +38,28 @@ test('the fixture directory is not a loophole: a new file there, or a swapped fi
 test('signature and name helpers: ordinary source, JSON, markdown and shell are not flagged', () => {
   for (const t of ['module.exports = {};\n', '{"a":1}\n', '# Title\n', '#!/bin/sh\necho hi\n', 'name: ci\non: [push]\n']) assert.equal(signature(Buffer.from(t)), null, t); assert.deepEqual(nameFindings('src/media/videoInspection.js'), []); assert.deepEqual(nameFindings('docs/launch/BG_CREATIVE_INTELLIGENCE_02_ARCHITECTURE.md'), []);
   assert.deepEqual(nameFindings('docs/launch/BG_SOURCE_PACK_NOTES.md').length, 1);
+});
+
+// ---- staged-blob integrity: the scan reads the INDEX, never the working tree ----
+const scanDir = (d) => Object.fromEntries(scanRepo(d).map((b) => [b.file, b.reasons.join('; ')]));
+const withRepo = (files, fn) => { const d = tmpRepo(files); try { return fn(d); } finally { fs.rmSync(d, { recursive: true, force: true }); } };
+test('index vs working tree: a staged leak is flagged even when the working-tree copy is cleaned afterwards; an unstaged working-tree change is not what a commit contains', () => {
+  withRepo({ 'src/helper.js': MP4, 'ok.js': 'const a = 1;\n' }, (d) => { fs.writeFileSync(path.join(d, 'src/helper.js'), 'module.exports = 1;\n'); const r = scanDir(d); assert.match(r['src/helper.js'], /binary signature/, 'staged bytes decide'); assert.equal(r['ok.js'], undefined); });
+  withRepo({ 'src/clean.js': 'module.exports = 1;\n' }, (d) => { fs.writeFileSync(path.join(d, 'src/clean.js'), MP4); assert.deepEqual(scanDir(d), {}, 'unstaged modification is outside the staged content (documented)'); git(d, 'add', '-A'); assert.match(scanDir(d)['src/clean.js'], /binary signature/, 'once staged it is flagged'); });
+  withRepo({ 'big.js': Buffer.alloc(2 * 1024 * 1024 + 5, 0x61) }, (d) => { fs.writeFileSync(path.join(d, 'big.js'), 'small'); assert.match(scanDir(d)['big.js'], /larger than 2 MiB/, 'size comes from the blob'); });
+  withRepo({ 'src/ok.js': 'x' }, (d) => { fs.writeFileSync(path.join(d, 'data.bin'), JPG); git(d, 'add', 'data.bin'); fs.rmSync(path.join(d, 'data.bin')); assert.match(scanDir(d)['data.bin'], /binary signature/, 'staged file deleted from the working tree is still flagged'); git(d, 'rm', '-q', '--cached', 'data.bin'); assert.equal(scanDir(d)['data.bin'], undefined, 'removed from the index: gone'); });
+});
+test('index vs working tree for the pinned fixtures: swapped staged bytes are flagged even if the original is restored on disk; a swapped working copy of a staged original is not part of the commit', () => {
+  const real = path.join(__dirname, 'fixtures', 'video-inspection'); const name = Object.keys(FIXTURES)[0].split('/').pop(); const rel = `test/fixtures/video-inspection/${name}`; const original = fs.readFileSync(path.join(real, name));
+  withRepo({ [rel]: MP4 }, (d) => { fs.writeFileSync(path.join(d, rel), original); assert.match(scanDir(d)[rel], /differs from its pinned hash/); });
+  withRepo({ [rel]: original }, (d) => { fs.writeFileSync(path.join(d, rel), MP4); assert.deepEqual(scanDir(d), {}); });
+});
+test('symlinks, submodule entries and repositories with no files are handled from the index', () => {
+  const r = flagged({ 'a.js': 'x' }, { links: { 'l.txt': '../outside' } }); assert.match(r['l.txt'], /symlink/);
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-leak-')); try { git(d, 'init', '-q'); assert.deepEqual(scanRepo(d), []); git(d, 'update-index', '--add', '--cacheinfo', '160000,1111111111111111111111111111111111111111,vendor/sub'); assert.match(scanDir(d)['vendor/sub'], /submodule\/gitlink/); } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+test('LIMITATION (documented): confidential PLAINTEXT is not detected; only files that label themselves private are flagged by the canary', () => {
+  const r = flagged({ 'notes/transcript.md': 'Interview transcript with client X. Pricing we agreed: 1234 per month. Competitor weaknesses: ...\n', 'notes/labelled.md': '# PRIVATE - do not commit\nsome text\n', 'notes/labelled2.txt': 'CONFIDENTIAL - not for public repository\n', 'notes/prose.md': 'We discuss private benchmark strategy in general terms.\n' });
+  assert.equal(r['notes/transcript.md'], undefined, 'unlabelled confidential plaintext passes: the guard is not a confidentiality clearance'); assert.match(r['notes/labelled.md'], /self-labelled/); assert.match(r['notes/labelled2.txt'], /self-labelled/); assert.equal(r['notes/prose.md'], undefined);
+  assert.ok(CANARY.test('PRIVATE - not posted anywhere')); assert.ok(!CANARY.test('private schema assertion'));
 });
