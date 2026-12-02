@@ -1,15 +1,41 @@
 'use strict';
-// BG-CREATIVE-INTELLIGENCE-02: private reference and benchmark media, brand asset packs, historical archives and ledgers must never be committed to this PUBLIC repository.
-// This guard fails the build if a tracked file has a media/archive/office extension outside the small allow-list of synthetic test fixtures, or if a tracked file is unusually large.
-const assert = require('node:assert/strict'); const { test } = require('node:test'); const { execFileSync } = require('node:child_process'); const path = require('node:path');
-const BLOCKED = /\.(mp4|mov|m4v|webm|mkv|avi|mp3|wav|aac|flac|m4a|jpe?g|png|gif|webp|heic|tiff?|psd|ai|indd|svg|pdf|zip|7z|rar|tar|tgz|gz|docx?|xlsx?|pptx?|csv)$/i;
-const ALLOWED = [/^test\/fixtures\/video-inspection\//, /^docs\/evidence\//, /^site\//, /^public\//, /^docs\/.*\.(svg|png)$/i, /\.csv$/i];
-const MAX_BYTES = 2 * 1024 * 1024;
-test('no private media, archives or office files are tracked outside the synthetic-fixture allow-list', () => {
-  const root = path.join(__dirname, '..'); const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
-  const offenders = files.filter((f) => BLOCKED.test(f) && !ALLOWED.some((a) => a.test(f)));
-  assert.deepEqual(offenders, [], `private-looking media/archive files are tracked: ${offenders.slice(0, 10).join(', ')}`);
-  const fs = require('node:fs'); const big = files.filter((f) => { try { return fs.statSync(path.join(root, f)).size > MAX_BYTES && !/^package-lock\.json$/.test(f); } catch { return false; } });
-  assert.deepEqual(big, [], `unusually large tracked files (>2 MiB): ${big.slice(0, 10).join(', ')}`);
+// BG-CREATIVE-INTELLIGENCE-02: private reference/benchmark media, brand asset packs, historical archives and ledgers must never be committed to this PUBLIC repository.
+// The scanner (scripts/ci/private-media-scan.js) has no directory or extension allowances: only four synthetic fixtures, pinned by exact path AND SHA-256. These tests run the real repository and
+// then adversarial attempts in disposable git repositories (disguised names, renamed binaries, symlinks, LFS, embedded data URIs, swapped fixtures, previously allowed directories).
+const assert = require('node:assert/strict'); const { test } = require('node:test'); const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path'); const { execFileSync } = require('node:child_process');
+const { scanRepo, FIXTURES, signature, nameFindings } = require('../scripts/ci/private-media-scan');
+const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', ...a], { cwd, stdio: 'pipe' });
+function tmpRepo(files, { links = {} } = {}) { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-leak-')); git(d, 'init', '-q'); for (const [f, c] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), c); } for (const [f, t] of Object.entries(links)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.symlinkSync(t, path.join(d, f)); } git(d, 'add', '-A'); return d; }
+const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(40)]); const ZIP = Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4]), Buffer.alloc(60)]); const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(60)]); const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), Buffer.alloc(60)]);
+const flagged = (files, opts) => { const d = tmpRepo(files, opts); try { return Object.fromEntries(scanRepo(d).map((b) => [b.file, b.reasons.join('; ')])); } finally { fs.rmSync(d, { recursive: true, force: true }); } };
+
+test('the real repository is clean: only the four pinned synthetic fixtures contain media, with exact hashes; no directory or extension is exempt', () => {
+  assert.deepEqual(scanRepo(path.join(__dirname, '..')), []); assert.equal(Object.keys(FIXTURES).length, 4); for (const [f, h] of Object.entries(FIXTURES)) assert.match(h, /^[0-9a-f]{64}$/, f);
 });
-test('the guard recognises the extensions it exists to block', () => { for (const f of ['x.mp4', 'a/b.MOV', 'logo.psd', 'pack.zip', 'ledger.xlsx', 'brief.docx', 'poster.pdf', 'clip.webm', 'ref.jpg']) assert.ok(BLOCKED.test(f), f); assert.ok(!BLOCKED.test('src/a.js')); });
+test('previously allowed locations are NOT exempt: site/, public/, docs/evidence/, docs images and CSV files are flagged', () => {
+  const r = flagged({ 'site/hero.jpg': JPG, 'public/a.mov': MP4, 'docs/evidence/shot.png': PNG, 'docs/diagram.svg': '<svg/>', 'docs/diagram2.png': PNG, 'data/export.csv': 'a,b\n1,2\n', 'src/ok.js': 'module.exports = 1;\n' });
+  for (const f of ['site/hero.jpg', 'public/a.mov', 'docs/evidence/shot.png', 'docs/diagram.svg', 'docs/diagram2.png', 'data/export.csv']) assert.ok(r[f], `${f} must be flagged`); assert.equal(r['src/ok.js'], undefined);
+});
+test('disguised names are flagged: case variants, trailing dot/space, double extensions and private-bundle names', () => {
+  const r = flagged({ 'clip.MP4': MP4, 'clip2.mp4.': MP4, 'clip3.mp4.txt': 'x', 'archive.tar.gz.bak': 'x', 'a/b/Benchmark.Mov': MP4, 'Source_Pack_v1.2.md': 'x', 'notes/Intelligence-Pack.txt': 'x', 'BizGenie_PRIVATE_Historical_Handoff.txt': 'x', 'FONZO BG file.txt': 'x', 'pack.zip': ZIP, 'ledger.xlsx': ZIP });
+  for (const f of Object.keys(r)) assert.ok(r[f]); for (const f of ['clip.MP4', 'clip3.mp4.txt', 'archive.tar.gz.bak', 'Source_Pack_v1.2.md', 'notes/Intelligence-Pack.txt', 'BizGenie_PRIVATE_Historical_Handoff.txt', 'FONZO BG file.txt']) assert.ok(r[f], f);
+});
+test('renamed binaries are caught by CONTENT signature whatever the name', () => {
+  const r = flagged({ 'src/helper.js': MP4, 'notes.txt': ZIP, 'data.bin': JPG, 'readme.md': PNG, 'x/y/z.json': Buffer.from('%PDF-1.7\n'), 'audio.dat': Buffer.from('ID3\x03\x00\x00', 'latin1'), 'v.dat': Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]), 'w.dat': Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WAVE')]), 'ok.js': 'const a = 1;\n' });
+  for (const f of ['src/helper.js', 'notes.txt', 'data.bin', 'readme.md', 'x/y/z.json', 'audio.dat', 'v.dat', 'w.dat']) assert.match(r[f] || '', /binary signature/, f); assert.equal(r['ok.js'], undefined);
+});
+test('size, symlink, LFS and embedded-payload evasions are flagged', () => {
+  const big = Buffer.alloc(2 * 1024 * 1024 + 10, 0x61); const uri = `![x](data:image/png;base64,${'QUJD'.repeat(1000)})`;
+  const r = flagged({ 'src/big.js': big, 'media/blob.dat': 'version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 123\n', '.gitattributes': '*.bin filter=lfs diff=lfs merge=lfs -text\n', 'docs/inline.md': uri, 'docs/small-inline.md': '![x](data:image/png;base64,QUJD)' }, { links: { 'docs/link.txt': '/etc/passwd' } });
+  assert.match(r['src/big.js'], /larger than 2 MiB/); assert.match(r['media/blob.dat'], /git-lfs pointer/); assert.match(r['.gitattributes'], /git-lfs attribute/); assert.match(r['docs/inline.md'], /base64 data URI/); assert.match(r['docs/link.txt'], /symlink/); assert.equal(r['docs/small-inline.md'], undefined, 'tiny inline images are not the target');
+});
+test('the fixture directory is not a loophole: a new file there, or a swapped fixture, is flagged; the pinned fixture content passes', () => {
+  const real = path.join(__dirname, 'fixtures', 'video-inspection'); const name = Object.keys(FIXTURES)[0].split('/').pop();
+  const ok = flagged({ [`test/fixtures/video-inspection/${name}`]: fs.readFileSync(path.join(real, name)) }); assert.deepEqual(ok, {});
+  const swapped = flagged({ [`test/fixtures/video-inspection/${name}`]: MP4 }); assert.match(swapped[`test/fixtures/video-inspection/${name}`], /differs from its pinned hash/);
+  const added = flagged({ 'test/fixtures/video-inspection/private-reference.mp4': MP4, 'test/fixtures/video-inspection/extra.jpg': JPG }); assert.ok(added['test/fixtures/video-inspection/private-reference.mp4'] && added['test/fixtures/video-inspection/extra.jpg']);
+});
+test('signature and name helpers: ordinary source, JSON, markdown and shell are not flagged', () => {
+  for (const t of ['module.exports = {};\n', '{"a":1}\n', '# Title\n', '#!/bin/sh\necho hi\n', 'name: ci\non: [push]\n']) assert.equal(signature(Buffer.from(t)), null, t); assert.deepEqual(nameFindings('src/media/videoInspection.js'), []); assert.deepEqual(nameFindings('docs/launch/BG_CREATIVE_INTELLIGENCE_02_ARCHITECTURE.md'), []);
+  assert.deepEqual(nameFindings('docs/launch/BG_SOURCE_PACK_NOTES.md').length, 1);
+});
