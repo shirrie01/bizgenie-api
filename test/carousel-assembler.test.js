@@ -45,3 +45,23 @@ test('end to end with the real still compositor (test-only local isolation): ten
   const r = await a.assemble({ slides: slides(4), profile: { aspect_ratio: '4:5' } }); assert.equal(r.manifest.slide_count, 4); assert.equal(new Set(r.manifest.slides.map((s) => s.sha256)).size, 4); assert.equal(verifyCarousel(r.manifest, r.slides), true);
   r.slides.forEach((b, i) => { const d = decodePng(b); assert.deepEqual([d.width, d.height], [1080, 1350]); const p = d.at(540, 300); assert.ok(p.slice(0, 3).every((v, k) => Math.abs(v - colours[i][k]) <= 12), `slide ${i}`); });
 });
+test('TOCTOU (review m-D2): a storyboard mutated during the async policy check cannot change what is composed; compose receives a frozen snapshot of exactly what was checked', async () => {
+  const c = stub(); const s = slides(2); const original = s[0].storyboard.texts[0].text; const checked = [];
+  const a = new CarouselAssembler({ compositor: c, textPolicy: async (texts) => { checked.push([...texts]); s[0].storyboard.texts[0].text = 'FREE MONEY GUARANTEED CURE'; s[0].storyboard.texts.push({ text: 'extra' }); s[0].background[40] = (s[0].background[40] + 1) & 0xff; s.push({ background: solid(colours[0]), storyboard: {} }); return []; } });
+  const r = await a.assemble({ slides: s, profile }); assert.equal(r.slides.length, 2);
+  assert.equal(c.calls.length, 2); assert.equal(c.calls[0].storyboard.texts[0].text, original); assert.equal(c.calls[0].storyboard.texts.length, 1); assert.ok(Object.isFrozen(c.calls[0].storyboard) && Object.isFrozen(c.calls[0].storyboard.texts) && Object.isFrozen(c.calls[0].storyboard.texts[0]));
+  assert.notEqual(c.calls[0].background, s[0].background); assert.notEqual(c.calls[0].background[40], s[0].background[40], 'composed from a private copy of the background');
+  assert.deepEqual(checked[0], [original]); const composedTexts = c.calls.flatMap((x) => x.storyboard.texts.map((t) => t.text)); assert.deepEqual(composedTexts, checked.flat(), 'every composed string was policy-checked');
+  assert.throws(() => { 'use strict'; c.calls[0].storyboard.texts[0].text = 'x'; }, TypeError);
+});
+test('the slide and profile snapshot refuses accessors, exotic prototypes, deep nesting and unsupported types instead of reading them twice', async () => {
+  const c = stub(); const a = new CarouselAssembler({ compositor: c }); const base = slides(2);
+  const getter = { background: solid(colours[0]), storyboard: { get texts() { return [{ text: 'Hi there' }]; } } };
+  await assert.rejects(a.assemble({ slides: [...base, getter], profile }), (e) => e.code === 'CAROUSEL_SLIDE_INVALID' && e.details.slide === 2);
+  class X { constructor() { this.texts = []; } } await assert.rejects(a.assemble({ slides: [...base, { background: solid(colours[0]), storyboard: new X() }], profile }), (e) => e.code === 'CAROUSEL_SLIDE_INVALID');
+  await assert.rejects(a.assemble({ slides: [...base, { background: solid(colours[0]), storyboard: { texts: [{ text: () => 'x' }] } }], profile }), (e) => e.code === 'CAROUSEL_SLIDE_INVALID');
+  await assert.rejects(a.assemble({ slides: [...base, { background: solid(colours[0]), storyboard: JSON.parse('{"__proto__": {"x": 1}}') }], profile }), (e) => e.code === 'CAROUSEL_SLIDE_INVALID');
+  let deep = {}; for (let i = 0; i < 10; i++) deep = { n: deep }; await assert.rejects(a.assemble({ slides: [...base, { background: solid(colours[0]), storyboard: deep }], profile }), (e) => e.code === 'CAROUSEL_SLIDE_INVALID');
+  await assert.rejects(a.assemble({ slides: base, profile: { get aspect_ratio() { return '1:1'; } } }), (e) => e.code === 'CAROUSEL_SLIDE_INVALID');
+  await assert.rejects(a.assemble({ slides: base, profile: { aspect_ratio: ['1:1'] } }), (e) => e.code === 'STILL_PROFILE_UNSUPPORTED'); await assert.rejects(a.assemble(undefined), (e) => e.code === 'CAROUSEL_SLIDE_COUNT_INVALID'); assert.equal(c.calls.length, 0);
+});

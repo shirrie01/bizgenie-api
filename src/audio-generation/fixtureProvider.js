@@ -29,12 +29,14 @@ class FixtureAudioGenerationProvider extends AudioGenerationProvider {
   constructor({ maxJobs = 64, pollsBeforeComplete = 1 } = {}) { super(); this.id = 'fixture.audio.v1'; this.maxJobs = maxJobs; this.pollsBeforeComplete = pollsBeforeComplete; this.jobs = new Map(); }
   async submit(request) {
     const parsed = AudioGenerationRequestSchema.safeParse(request); if (!parsed.success) throw new AudioRequestInvalidError();
-    const r = parsed.data; const jobId = `fixture-${sha256(JSON.stringify([r.execution_id, r.generation_id, r.kind, r.text || '', r.duration_seconds])).slice(0, 24)}`;
-    if (!this.jobs.has(jobId)) { if (this.jobs.size >= this.maxJobs) throw new AudioGenerationError(429, 'AUDIO_FIXTURE_CAPACITY', 'Fixture provider capacity reached'); this.jobs.set(jobId, { request: r, polls: 0 }); }
+    const r = parsed.data; const jobId = `fixture-${sha256(JSON.stringify([r.user_id, r.project_id, r.execution_id, r.generation_id, r.kind, r.text || '', r.duration_seconds])).slice(0, 24)}`; // tenant-bound (review m-D6)
+    if (!this.jobs.has(jobId)) { if (this.jobs.size >= this.maxJobs) throw new AudioGenerationError(429, 'AUDIO_FIXTURE_CAPACITY', 'Fixture provider capacity reached'); this.jobs.set(jobId, { request: r, polls: 0, owner: `${r.user_id}\u0000${r.project_id}` }); }
     return normalizeSubmission({ provider: this.id, provider_job_id: jobId, provider_model: r.provider_model || 'fixture-synth-1' });
   }
-  async poll({ provider_job_id: jobId } = {}) {
-    const job = typeof jobId === 'string' ? this.jobs.get(jobId) : undefined;
+  // poll({ provider_job_id, user_id, project_id }): the caller's tenant must match the submitting tenant. A job that exists but belongs to another tenant answers EXACTLY like an unknown job (no oracle).
+  async poll({ provider_job_id: jobId, user_id: userId, project_id: projectId } = {}) {
+    let job = typeof jobId === 'string' && typeof userId === 'string' && typeof projectId === 'string' ? this.jobs.get(jobId) : undefined;
+    if (job && job.owner !== `${userId}\u0000${projectId}`) job = undefined;
     if (!job) return normalizePoll({ provider: this.id, provider_job_id: String(jobId || 'unknown').slice(0, 200) || 'unknown', provider_model: 'fixture-synth-1', status: 'failed', error_code: 'AUDIO_PROVIDER_FAILED' });
     job.polls += 1; const base = { provider: this.id, provider_job_id: jobId, provider_model: job.request.provider_model || 'fixture-synth-1' };
     if (job.polls <= this.pollsBeforeComplete) return normalizePoll({ ...base, status: 'processing' });

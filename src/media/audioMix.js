@@ -8,7 +8,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const port = require('./stillSandboxPort');
 const { AudioInspector, audioKind } = require('./audioInspection');
-const { assertAssetLicensed, AudioLicenceError } = require('./audioLicence');
+const { resolveAssetLicence, AudioLicenceError } = require('./audioLicence');
 const { fail, MiB } = port;
 
 const LIMITS = Object.freeze({ inputBytes: 5 * MiB, outputBytes: 16 * MiB, maxSeconds: 60, minSeconds: 0.5, maxSfx: 4, timeoutMs: 60000, cpuSeconds: 60, addressSpace: 2048 * MiB });
@@ -17,18 +17,19 @@ const t3 = (v) => v.toFixed(3);
 const num = (v, lo, hi, code, d) => { const x = v === undefined ? d : v; if (typeof x !== 'number' || !Number.isFinite(x) || x < lo || x > hi) fail(code); return x; };
 const KEYS = ['narration', 'music', 'sfx', 'duration_seconds', 'music_gain_db', 'sfx_gain_db', 'duck'];
 
-function validateMix(req, licenceOptions) {
+// async since D-2: every stem's licence is resolved by the injected server-side resolver and bound to the SHA-256 of the exact bytes that will be mixed (review M-D1).
+async function validateMix(req, licenceOptions) {
   if (!req || typeof req !== 'object' || Array.isArray(req) || Object.keys(req).some((k) => !KEYS.includes(k))) fail('AUDIO_MIX_INVALID');
   const duration = num(req.duration_seconds, LIMITS.minSeconds, LIMITS.maxSeconds, 'AUDIO_MIX_INVALID'); if (req.duration_seconds === undefined) fail('AUDIO_MIX_INVALID');
   const stems = [];
-  const take = (kind, item, extra = {}) => {
+  const take = async (kind, item, extra = {}) => {
     if (!item || typeof item !== 'object' || Object.keys(item).some((k) => !['audio', 'licence', 'start_seconds'].includes(k))) fail('AUDIO_MIX_INVALID');
-    try { assertAssetLicensed({ kind, licence: item.licence }, licenceOptions); } catch (e) { if (e instanceof AudioLicenceError) fail(e.code); throw e; }
     const k = audioKind(item.audio); if (!k || item.audio.length > LIMITS.inputBytes) fail('AUDIO_MIX_INPUT_INVALID');
-    stems.push({ kind, bytes: item.audio, ext: k, ...extra });
+    let bound; try { bound = await resolveAssetLicence({ kind, audio: item.audio, licence: item.licence }, licenceOptions); } catch (e) { if (e instanceof AudioLicenceError) fail(e.code, e.status); throw e; }
+    stems.push({ kind, bytes: bound.bytes, ext: audioKind(bound.bytes), sha256: bound.asset_sha256, licence: bound.licence, ...extra });
   };
-  if (req.narration !== undefined) take('narration', req.narration); if (req.music !== undefined) take('music', req.music);
-  if (req.sfx !== undefined) { if (!Array.isArray(req.sfx) || req.sfx.length > LIMITS.maxSfx) fail('AUDIO_MIX_INVALID'); for (const s of req.sfx) take('sfx', s, { start: num(s && s.start_seconds, 0, duration, 'AUDIO_MIX_INVALID', 0) }); }
+  if (req.narration !== undefined) await take('narration', req.narration); if (req.music !== undefined) await take('music', req.music);
+  if (req.sfx !== undefined) { if (!Array.isArray(req.sfx) || req.sfx.length > LIMITS.maxSfx) fail('AUDIO_MIX_INVALID'); for (const s of req.sfx) await take('sfx', s, { start: num(s && s.start_seconds, 0, duration, 'AUDIO_MIX_INVALID', 0) }); }
   if (!stems.length) fail('AUDIO_MIX_INVALID');
   return { duration, stems, musicGain: num(req.music_gain_db, -30, 0, 'AUDIO_MIX_INVALID', -14), sfxGain: num(req.sfx_gain_db, -30, 6, 'AUDIO_MIX_INVALID', -6), duck: req.duck === undefined ? true : req.duck === true ? true : req.duck === false ? false : fail('AUDIO_MIX_INVALID') };
 }
@@ -49,24 +50,25 @@ function buildMixArgs(plan, files) {
 }
 
 class AudioMixer {
-  constructor({ bwrap = '/usr/bin/bwrap', prlimit = '/usr/bin/prlimit', ffmpeg = '/usr/bin/ffmpeg', ffprobe = '/usr/bin/ffprobe', isolation = 'bubblewrap', allowUnsandboxedForTests = false, licenceOptions = {}, timeoutMs = LIMITS.timeoutMs, maxConcurrent = 2, spawn, lufsTolerance = 3 } = {}) {
+  constructor({ bwrap = '/usr/bin/bwrap', prlimit = '/usr/bin/prlimit', ffmpeg = '/usr/bin/ffmpeg', ffprobe = '/usr/bin/ffprobe', isolation = 'bubblewrap', allowUnsandboxedForTests = false, licenceOptions = {}, licenceResolver, timeoutMs = LIMITS.timeoutMs, maxConcurrent = 2, spawn, lufsTolerance = 3 } = {}) {
     if (!['bubblewrap', 'local'].includes(isolation) || (isolation === 'local' && allowUnsandboxedForTests !== true)) throw new TypeError('AUDIO_SANDBOX_REQUIRED');
     if (![bwrap, prlimit, ffmpeg, ffprobe].every((x) => typeof x === 'string' && /^\/[A-Za-z0-9/_.-]+$/.test(x))) throw new TypeError('AUDIO_TOOL_PATH_INVALID');
+    if (licenceResolver !== undefined && typeof licenceResolver !== 'function') throw new TypeError('AUDIO_LICENCE_RESOLVER_INVALID');
     this.inspector = new AudioInspector({ bwrap, prlimit, ffmpeg, ffprobe, isolation, allowUnsandboxedForTests, spawn });
-    Object.assign(this, { id: 'ffmpeg.audiomix.v1', bwrap, prlimit, ffmpeg, isolation, licenceOptions, timeoutMs, maxConcurrent, spawn, lufsTolerance, active: 0 });
+    Object.assign(this, { id: 'ffmpeg.audiomix.v1', bwrap, prlimit, ffmpeg, isolation, licenceOptions: { ...licenceOptions, resolver: licenceResolver }, timeoutMs, maxConcurrent, spawn, lufsTolerance, active: 0 });
   }
   // mix({ narration?, music?, sfx?: [{ audio, licence, start_seconds }], duration_seconds }) -> { audio: Buffer (WAV), report }
   async mix(req) {
-    const plan = validateMix(req, this.licenceOptions);
+    const plan = await validateMix(req, this.licenceOptions);
     if (this.active >= this.maxConcurrent) fail('AUDIO_MIXER_BUSY', 503);
     this.active += 1; let dir;
     try {
       dir = await mkdtemp(path.join(tmpdir(), 'bg-mix-')); await chmod(dir, 0o700); const outDir = path.join(dir, 'out'); await mkdir(outDir, { mode: 0o777 });
       const host = plan.stems.map((s, i) => path.join(dir, `in-${i}.${s.ext}`)); for (let i = 0; i < host.length; i++) await writeFile(host[i], plan.stems[i].bytes, { mode: 0o444, flag: 'wx' });
       const sandboxed = this.isolation === 'bubblewrap'; const innerIn = plan.stems.map((s, i) => (sandboxed ? `/in/in-${i}.${s.ext}` : host[i])); const output = sandboxed ? '/out/output.wav' : path.join(outDir, 'output.wav');
-      const cmd = [this.ffmpeg, ...buildMixArgs(plan, { inputs: innerIn, output })]; const argv = sandboxed ? port.buildSandboxArgs({ inputs: host.map((h, i) => [h, innerIn[i]]), outputDir: outDir, command: cmd }) : cmd;
-      const res = await port.runHardened(argv, { timeoutMs: this.timeoutMs, prlimit: this.prlimit, spawn: this.spawn, limits: { cpuSeconds: LIMITS.cpuSeconds, addressSpace: LIMITS.addressSpace, fileSize: LIMITS.outputBytes + MiB } });
-      if (port.sandboxDenied(res, this.isolation)) fail('AUDIO_SANDBOX_UNAVAILABLE', 503); if (res.code !== 0) fail('AUDIO_MIX_FAILED');
+      const cmd = [this.ffmpeg, ...buildMixArgs(plan, { inputs: innerIn, output })]; const argv = sandboxed ? port.buildSandboxArgs({ inputs: host.map((h, i) => [h, innerIn[i]]), outputDir: outDir, command: cmd, bwrap: this.bwrap }) : cmd;
+      const res = await port.runHardened(argv, { isolation: this.isolation, bwrap: this.bwrap, timeoutMs: this.timeoutMs, prlimit: this.prlimit, spawn: this.spawn, limits: { cpuSeconds: LIMITS.cpuSeconds, addressSpace: LIMITS.addressSpace, fileSize: LIMITS.outputBytes + MiB }, watch: { dir: outDir, maxBytes: LIMITS.outputBytes + MiB, maxEntries: 8 } });
+      if (port.sandboxDenied(res)) fail('AUDIO_SANDBOX_UNAVAILABLE', 503); if (res.status !== 'ok') fail('AUDIO_MIX_FAILED');
       const audio = await port.readRegularOutput(path.join(outDir, 'output.wav'), LIMITS.outputBytes).catch(() => fail('AUDIO_MIX_OUTPUT_INVALID'));
       const report = await this.inspector.inspect(audio, { codecs: ['pcm_s16le'], sample_rate: 48000, channels: 2, expected_seconds: plan.duration, duration_tolerance: 0.15, target_lufs: TARGET.lufs, lufs_tolerance: this.lufsTolerance, max_true_peak_dbfs: -0.5 });
       if (!report.ok) fail('AUDIO_MIX_OUTPUT_INVALID');

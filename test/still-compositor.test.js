@@ -70,7 +70,6 @@ test('spawn failure, missing tool, sandbox denial, non-zero exit, timeout and mi
     ['exit 0 but no output', ({ c }) => c.emit('close', 0), 'STILL_OUTPUT_INVALID'], ['killed by signal', ({ c }) => c.emit('close', null), 'STILL_COMPOSITION_FAILED'],
   ];
   for (const [name, handler, want] of cases) { const s = name === 'spawn throws' ? () => { throw new Error('x'); } : fakeSpawn(handler); await assert.rejects(compose(comp(s)), (e) => e.code === want, name); }
-  await assert.rejects(compose(comp(fakeSpawn(({ c }) => { c.stderr.emit('data', 'bwrap: No permissions to create new namespace'); c.emit('close', 1); }), { isolation: 'bubblewrap' })), (e) => e.code === 'STILL_SANDBOX_UNAVAILABLE' && e.status === 503);
   await assert.rejects(compose(comp(fakeSpawn(() => {}), { timeoutMs: 20 })), (e) => e.code === 'STILL_COMPOSITION_FAILED');
 });
 test('output tampering is refused: wrong magic bytes, an oversize file, and a probe that denies, fails or reports another shape', async () => {
@@ -80,12 +79,42 @@ test('output tampering is refused: wrong magic bytes, an oversize file, and a pr
   const probe = (info) => ({ cmd, args, c }) => { const isProbe = args.some((a) => /ffprobe$/.test(a)); void cmd; if (!isProbe) return writeOut(real)({ args, c }); if (info === 'deny') { c.stderr.emit('data', 'bwrap: denied'); return c.emit('close', 1); } if (info === 'fail') return c.emit('close', 1); c.stdout.emit('data', info); c.emit('close', 0); };
   const good = JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'png', width: 1080, height: 1080, pix_fmt: 'rgb24' }] });
   assert.deepEqual(await compose(comp(fakeSpawn(probe(good)))), real);
-  assert.deepEqual(await compose(comp(fakeSpawn(probe(good)), { isolation: 'bubblewrap' })), real); // the same fakes also drive the sandboxed argv path
   await assert.rejects(compose(comp(fakeSpawn(probe('fail')))), (e) => e.code === 'STILL_OUTPUT_INVALID');
   await assert.rejects(compose(comp(fakeSpawn(probe('garbage')))), (e) => e.code === 'STILL_OUTPUT_INVALID');
   await assert.rejects(compose(comp(fakeSpawn(probe(good.replace('1080', '999'))))), (e) => e.code === 'STILL_OUTPUT_INVALID');
   await assert.rejects(compose(comp(fakeSpawn(probe(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'png', width: 1080, height: 1080, pix_fmt: 'rgb24' }, { codec_type: 'audio' }] }))))), (e) => e.code === 'STILL_OUTPUT_INVALID');
-  await assert.rejects(compose(comp(fakeSpawn(probe('deny')), { isolation: 'bubblewrap' })), (e) => e.code === 'STILL_SANDBOX_UNAVAILABLE');
+});
+// ---- bubblewrap path through the C1 helper (D-2), driven by stub tools: no real sandbox needed ----
+const os = require('node:os'), path = require('node:path');
+const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-d2-still-')); test.after(() => fs.rmSync(stubDir, { recursive: true, force: true }));
+const tool = (name, body) => { const f = path.join(stubDir, name); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); return f; };
+const prl = tool('prlimit', 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"');
+const FIND = 'out=""; probe=0; prev=""; p2=""; for a in "$@"; do if [ "$p2" = "--bind" ] && [ "$a" = "/out" ]; then out="$prev"; fi; case "$a" in */ffprobe) probe=1;; esac; p2="$prev"; prev="$a"; done;';
+const bwrapStub = ({ png, probeJson, compose = 'exit 0', probe }) => { const pf = path.join(stubDir, `o-${Math.random().toString(36).slice(2)}.png`); if (png) fs.writeFileSync(pf, png); const jf = pf + '.json'; if (probeJson) fs.writeFileSync(jf, probeJson); return tool(`bwrap-${Math.random().toString(36).slice(2)}`, `${FIND}\nif [ $probe = 1 ]; then ${probe || `cat ${jf}; exit 0`}; fi\n${png ? `cp ${pf} "$out/output.png";` : ''} ${compose}`); };
+const bw = (bwrap, o = {}) => new StillCompositor({ fontFile: FONT, bwrap, prlimit: prl, ...o });
+test('bubblewrap path (C1 run via stubs): setup failure is unavailable 503; hostile later or multi-line tool text is not; a good run verifies output through the separate probe; a flooding writer is killed by the watcher', async () => {
+  const real = encodePng(1080, 1080, () => BLUE, { alpha: false }); const good = JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'png', width: 1080, height: 1080, pix_fmt: 'rgb24' }] });
+  assert.deepEqual(await compose(bw(bwrapStub({ png: real, probeJson: good }))), real);
+  await assert.rejects(compose(bw(bwrapStub({ compose: 'echo "bwrap: No permissions to create new namespace" >&2; exit 1' }))), (e) => e.code === 'STILL_SANDBOX_UNAVAILABLE' && e.status === 503);
+  await assert.rejects(compose(bw(bwrapStub({ compose: 'echo "boom" >&2; echo "bwrap: pretend" >&2; exit 1' }))), (e) => e.code === 'STILL_COMPOSITION_FAILED', 'hostile text later in stderr must not become a retryable 503');
+  await assert.rejects(compose(bw(bwrapStub({ compose: 'echo "prlimit: x" >&2; echo "second line" >&2; exit 1' }))), (e) => e.code === 'STILL_COMPOSITION_FAILED');
+  await assert.rejects(compose(bw(bwrapStub({ png: real, probe: 'echo "bwrap: denied" >&2; exit 1' }))), (e) => e.code === 'STILL_SANDBOX_UNAVAILABLE');
+  await assert.rejects(compose(bw(bwrapStub({ png: real, probe: 'exit 1' }))), (e) => e.code === 'STILL_OUTPUT_INVALID');
+  await assert.rejects(compose(bw(bwrapStub({ png: real, probeJson: good.replace('1080', '999') }))), (e) => e.code === 'STILL_OUTPUT_INVALID');
+  await assert.rejects(compose(bw(bwrapStub({ png: real, probeJson: 'garbage' }))), (e) => e.code === 'STILL_OUTPUT_INVALID');
+  await assert.rejects(compose(new StillCompositor({ fontFile: FONT, bwrap: '/nonexistent/bwrap', prlimit: prl })), (e) => e.code === 'STILL_SANDBOX_UNAVAILABLE');
+  const t0 = Date.now(); await assert.rejects(compose(bw(bwrapStub({ compose: 'head -c 40000000 /dev/zero > "$out/output.png"; exec sleep 20' }), { timeoutMs: 30000 })), (e) => e.code === 'STILL_COMPOSITION_FAILED'); assert.ok(Date.now() - t0 < 10000, 'killed by the output watcher, not the timeout');
+});
+test('the compositor argv for the sandbox uses the configured bubblewrap binary as argv[0] (the C1 guard compares it)', async () => {
+  const seen = path.join(stubDir, 'argv0'); const b = tool('bwrap-argv0', `echo "$0" > ${seen}; exit 1`); await assert.rejects(compose(bw(b)), () => true); assert.equal(fs.readFileSync(seen, 'utf8').trim(), b);
+});
+test('type confusion and caller mutation (review m-D4, TOCTOU): array ratio/format are refused; the plan holds private copies of every buffer', async () => {
+  for (const prof of [{ aspect_ratio: ['9:16'] }, { aspect_ratio: '1:1', format: ['png'] }, { aspect_ratio: { toString: () => '1:1' } }, { aspect_ratio: 1 }]) assert.throws(() => validateStillStoryboard({}, prof, bg()), (e) => e.code === 'STILL_PROFILE_UNSUPPORTED', JSON.stringify(prof));
+  const b = bg(), prod = product(), lg = logo(); const plan = validateStillStoryboard({ product_image: prod, logo_image: lg }, { aspect_ratio: '1:1' }, b);
+  assert.notEqual(plan.background, b); assert.notEqual(plan.product.image, prod); assert.notEqual(plan.logo.image, lg); assert.deepEqual(plan.background, b);
+  const orig = Buffer.from(b); let seen = null; const sp = fakeSpawn(({ args, c }) => { const f = args.find((a) => /background\.bin$/.test(a)); seen = fs.readFileSync(f); c.emit('close', 1); });
+  const mutating = local({ spawn: sp, textPolicy: async () => { b[16] = 0x7f; b[17] = 0x7f; return []; } });
+  await assert.rejects(mutating.compose({ background: b, storyboard: { texts: [{ text: 'Hi' }] }, profile: { aspect_ratio: '1:1' } }), () => true); assert.deepEqual(seen, orig, 'bytes written to the sandbox input are the validated bytes, not the mutated ones');
 });
 test('text policy refusal stops composition before any process is spawned; concurrency is bounded and the slot is released after failure', async () => {
   let spawned = 0; const s = fakeSpawn(({ c }) => { spawned++; c.emit('close', 1); });
