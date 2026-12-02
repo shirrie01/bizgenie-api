@@ -4,13 +4,22 @@
 const assert = require('node:assert/strict');
 const { createWorld, FOUNDER_ID } = require('./world');
 const { sha256, canonical, FIXED_NOW } = require('./determinism');
+const { InMemoryMediaAssetRepository, RightsAwareMediaReferenceLoader, objectKey } = require('../../../src/media');
+const { decideRelease } = require('../../../src/reference-studio/referenceGuard');
+const { evidenceDigest } = require('../../../src/quality/creativeAcceptance');
+const { createHash } = require('node:crypto');
+const GENERATE_REFS = ['image.generate.reference', 'video.generate.reference'];
 
 const SCHEMA = 'acc01-offline-journey.v1';
 const FOUNDER_ACTOR = Object.freeze({ kind: 'customer', auth_user_id: FOUNDER_ID });
 const RIGHTS_OWNED = Object.freeze({ source_kind: 'upload', rights_basis: 'owned', use_scope: 'brand_asset', people_present: false, retention_class: 'campaign', expires_at: '2027-12-01T00:00:00Z' });
-const RIGHTS_REFERENCE_ONLY = Object.freeze({ source_kind: 'upload', rights_basis: 'reference_only', retention_class: 'short', expires_at: '2027-06-01T00:00:00Z' });
+// reference_only fixtures declare EVERY other C5 fact (people_present, consent where people appear, a future expiry), so no other guard
+// (PEOPLE_UNDECLARED, CONSENT_MISSING, ASSET_EXPIRED) can mask the REFERENCE_ONLY branch: it is the only thing that can deny them.
+const RIGHTS_REFERENCE_ONLY = Object.freeze({ source_kind: 'upload', rights_basis: 'reference_only', people_present: false, retention_class: 'short', expires_at: '2027-06-01T00:00:00Z' });
+const RIGHTS_REFERENCE_ONLY_WITH_CONSENT = Object.freeze({ ...RIGHTS_REFERENCE_ONLY, people_present: true, consent_ref: 'CONSENT-SYN-REF-1' });
 const SLIDE_TEXTS = Object.freeze(['Meet the maker', 'Made in small batches', 'Follow for more']);
 
+const codeOfPromise = (p) => p.then(() => null, (e) => e);
 const calendarQuery = (scope) => ({ tenant_id: scope.tenant_id, project_id: scope.project_id, from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' });
 
 // ---- individual phases (each returns { ids, hashes, checks }) so tests can reuse them against a world they prepared ----
@@ -47,7 +56,40 @@ async function intakeAssets(world, scope) {
   ok('owned asset is released for generation with matching bytes', released.sha256 === owned.sha256 && Buffer.compare(released.bytes, owned.bytes) === 0);
   let refusal = null; try { await world.intake.service.referenceForGeneration(FOUNDER_ACTOR, ref.asset_id, scope, right); } catch (e) { refusal = e; }
   ok('reference_only asset is REFUSED for generation (RESOURCE_NOT_AVAILABLE 404)', refusal && refusal.code === 'RESOURCE_NOT_AVAILABLE' && refusal.status === 404);
-  return { owned, ref, ids: { owned_asset_id: owned.asset_id, reference_only_asset_id: ref.asset_id }, hashes: { owned_asset_sha256: owned.sha256, reference_only_asset_sha256: ref.sha256 }, checks, refusalCode: refusal.code };
+  // (1) Only the reference_only branch can deny these assets: every other fact is declared and clean, the reason is exactly REFERENCE_ONLY,
+  // and flipping ONLY the reference_only markers makes the very same row releasable.
+  const refWithConsent = await world.intake.ingest(FOUNDER_ACTOR, scope, { filename: 'competitor-people-reference.png', seed: 'reference-only-consent', idempotency_key: 'h.intake.reference.consent', ...RIGHTS_REFERENCE_ONLY_WITH_CONSENT });
+  const now = world.now(); const gen = { kind: 'generation_provider', tenant_id: scope.tenant_id };
+  for (const [label, asset] of [['people_present=false', ref], ['people_present=true with consent', refWithConsent]]) {
+    const row = world.intake.intakes.get(asset.asset_id);
+    ok(`reference_only fixture (${label}) declares every other guard fact and is unexpired`, row.people_present === (label === 'people_present=false' ? false : true) && (row.people_present === false || Boolean(row.consent_ref)) && new Date(row.expires_at) > now && row.state === 'ready');
+    const verdict = decideRelease({ asset: row, destination: gen, now });
+    ok(`reference_only (${label}) is denied by the REFERENCE_ONLY branch and by nothing else`, verdict.allowed === false && verdict.reason === 'REFERENCE_ONLY', verdict.reason);
+    const unmarked = decideRelease({ asset: { ...row, use_scope: 'brand_asset', rights_basis: 'owned' }, destination: gen, now });
+    ok(`the same row without reference_only markers (${label}) is releasable: no other guard was masking the branch`, unmarked.allowed === true, unmarked.reason);
+    let e = null; try { await world.intake.service.referenceForGeneration(FOUNDER_ACTOR, asset.asset_id, scope, right); } catch (err) { e = err; }
+    ok(`service refuses the reference_only asset (${label}) with the generic 404`, e && e.code === 'RESOURCE_NOT_AVAILABLE' && e.status === 404);
+  }
+  // (3a) Insert-time rights stripping: complete() withholds *.generate.reference from media_assets.allowed_uses for reference_only assets.
+  const usesOf = (a) => world.intake.mediaAssets.get(a.asset_id).allowed_uses;
+  ok('insert-time stripping: owned asset keeps image.generate.reference in allowed_uses', usesOf(owned).includes('image.generate.reference'));
+  for (const a of [ref, refWithConsent]) ok('insert-time stripping: reference_only asset allowed_uses lacks every *.generate.reference right but keeps campaign.preview', GENERATE_REFS.every((r) => !usesOf(a).includes(r)) && usesOf(a).includes('campaign.preview'), JSON.stringify(usesOf(a)));
+  // (3b) Read-time/loader denial, tested separately: even when allowed_uses WRONGLY advertises the right (legacy or tampered row), release is still denied.
+  const real = usesOf(ref).slice(); world.intake.mediaAssets.get(ref.asset_id).allowed_uses = [...real, 'image.generate.reference'];
+  let forgedErr = null; try { await world.intake.service.referenceForGeneration(FOUNDER_ACTOR, ref.asset_id, scope, right); } catch (err) { forgedErr = err; } finally { world.intake.mediaAssets.get(ref.asset_id).allowed_uses = real; }
+  ok('service denies a reference_only asset even though allowed_uses wrongly advertises image.generate.reference', forgedErr && forgedErr.code === 'RESOURCE_NOT_AVAILABLE');
+  const loaderCase = async (intakeRow, assetId) => { // the REAL RightsAwareMediaReferenceLoader over the real in-memory media repository
+    const repository = new InMemoryMediaAssetRepository(); const reads = []; const png = world.intake.syntheticPng('loader');
+    await repository.create({ asset_id: assetId, tenant_id: scope.tenant_id, project_id: scope.project_id, brand_id: scope.brand_id, source_kind: 'reference', media_kind: 'image', storage_bucket: 'media-bucket', storage_key: objectKey({ tenantId: scope.tenant_id, projectId: scope.project_id, mediaKind: 'image', assetId, extension: 'png' }), mime_type: 'image/png', allowed_uses: ['campaign.preview', 'image.generate.reference'], status: 'active', created_at: now.toISOString() });
+    repository.setIntake(assetId, intakeRow);
+    const loader = new RightsAwareMediaReferenceLoader({ repository, storage: { bucket: 'media-bucket', download: async (x) => { reads.push(x); return png; } }, delivery: 'bytes', now: () => now });
+    return codeOfPromise(loader.load({ asset_id: assetId, tenant_id: scope.tenant_id, project_id: scope.project_id, brand_id: scope.brand_id, required_right: 'image.generate.reference' })).then((e) => ({ e, reads }));
+  };
+  const refRow = world.intake.intakes.get(ref.asset_id); const loaderDenied = await loaderCase(refRow, ref.asset_id);
+  ok('loader denies a reference_only asset whose allowed_uses advertises the right, and reads no bytes', loaderDenied.e && loaderDenied.e.code === 'MEDIA_ASSET_NOT_AVAILABLE' && loaderDenied.reads.length === 0);
+  const loaderAllowed = await loaderCase({ ...world.intake.intakes.get(owned.asset_id) }, owned.asset_id);
+  ok('control: the same loader serves the owned asset (so the denial above is the reference_only branch, not a broken loader)', loaderAllowed.e === null && loaderAllowed.reads.length === 1);
+  return { owned, ref, ids: { owned_asset_id: owned.asset_id, reference_only_asset_id: ref.asset_id, reference_only_consent_asset_id: refWithConsent.asset_id }, hashes: { owned_asset_sha256: owned.sha256, reference_only_asset_sha256: ref.sha256, reference_only_consent_asset_sha256: refWithConsent.sha256 }, checks, refusalCode: refusal.code };
 }
 
 async function createCampaign(world, scope) {
@@ -94,6 +136,20 @@ async function treatmentAndQuality(world, { scope, campaignId, imageItemId, imag
   ok('advisory quality record stored for the image revision', failing.recorded === true && failing.advisory === true, JSON.stringify(failing).slice(0, 300));
   ok('failing criterion is reported but does not block (eligible=false, blocks=false)', failing.eligible === false && failing.blocks === false && failing.requires_customer_review === true);
   const textSubject = { ...subject, content_kind: 'copy', asset_version_id: 'text:launch-post', asset_sha256: sha256('Synthetic customer-written launch post.') };
+  // (2) Forged / unkeyed evidence is refused (M-B1 HMAC integrity). Every criterion below WOULD pass (verdict pass, score 9 >= 8) if its digest were trusted,
+  // so the only thing that can make it ineligible is the integrity check; removing that check makes this step red.
+  const textSubject0 = { ...subject, content_kind: 'copy', asset_version_id: 'text:forged-launch-post', asset_sha256: sha256('Synthetic forged launch post.') };
+  const scope0 = scopeFor(textItemId, textVariant); const rev0 = textVariant.current_revision_id; const honest = world.quality.buildEvidence(textSubject0, {}, scope0, rev0);
+  const retag = (fn) => Object.fromEntries(Object.entries(honest).map(([c, e]) => [c, { ...e, evidence_digest: fn(c, e) }]));
+  const unkeyed = retag((c, e) => createHash('sha256').update(canonical({ c, v: e.verdict, s: e.score, e: e.evaluator, b: e.basis_ref, fp: e.subject_fingerprint })).digest('hex')); // old unkeyed scheme
+  const wrongKey = retag((c, e) => evidenceDigest(c, e, e.subject_fingerprint, 'q7Zk-different-harness-key-M4xV9pLw2RtB8nYc'));
+  const garbage = retag(() => '0'.repeat(64)); const missing = retag(() => undefined);
+  for (const [label, evidence] of [['unkeyed SHA-256 digests', unkeyed], ['digests under the wrong key', wrongKey], ['all-zero digests', garbage], ['absent digests', missing]]) {
+    const r = await world.quality.service.assess({ scope: scopeFor(textItemId, textVariant), revision_id: textVariant.current_revision_id, subject: textSubject0, evidence });
+    ok(`forged evidence (${label}) is never eligible and is flagged EVIDENCE_INTEGRITY`, r.eligible === false && r.blocks === false && JSON.stringify(r.reasons || r).includes('EVIDENCE_INTEGRITY'), JSON.stringify(r).slice(0, 300));
+  }
+  const honestVerdict = await world.quality.service.assess({ scope: scopeFor(textItemId, textVariant), revision_id: textVariant.current_revision_id, subject: textSubject0, evidence: honest });
+  ok('control: the same evidence with keyed HMAC digests is eligible, so only integrity separated it from the forged variants', honestVerdict.eligible === true);
   const textScope = scopeFor(textItemId, textVariant); const passing = await world.quality.service.assess({ scope: textScope, revision_id: textVariant.current_revision_id, subject: textSubject, evidence: world.quality.buildEvidence(textSubject, {}, textScope, textVariant.current_revision_id) });
   ok('a passing assessment is also advisory-only', passing.eligible === true && passing.blocks === false);
   return { dna, dnaRecords, failing, passing, checks, ids: { quality_record_image: failing.record_id || null, quality_record_text: passing.record_id || null }, hashes: { dna_sha256: sha256(dna), treatment_sha256: dna.treatment_ref.sha256, quality_image_record_sha256: failing.record_sha256, quality_text_record_sha256: passing.record_sha256 } };
@@ -185,4 +241,4 @@ async function runFounderJourney({ guard = null, nowIso = FIXED_NOW } = {}) {
   if (failure) report.failure = String(failure.message || failure).slice(0, 500);
   return { report, world, context };
 }
-module.exports = { runFounderJourney, onboard, intakeAssets, createCampaign, planAndItems, treatmentAndQuality, mockedPayment, composeCarousel, scheduleDraft, FOUNDER_ACTOR, RIGHTS_OWNED, RIGHTS_REFERENCE_ONLY, SLIDE_TEXTS, calendarQuery, SCHEMA };
+module.exports = { runFounderJourney, onboard, intakeAssets, createCampaign, planAndItems, treatmentAndQuality, mockedPayment, composeCarousel, scheduleDraft, FOUNDER_ACTOR, RIGHTS_OWNED, RIGHTS_REFERENCE_ONLY, RIGHTS_REFERENCE_ONLY_WITH_CONSENT, SLIDE_TEXTS, calendarQuery, SCHEMA };

@@ -20,8 +20,8 @@ function buildEvidence(policy, subject, over = {}, scope = null, revisionId = nu
   }));
 }
 
-function createQualityWorld({ now, newId, blockingAuthorisation }) {
-  const policy = syntheticPolicy(); const repository = new InMemoryQualityRepository();
+function createQualityWorld({ now, newId, blockingAuthorisation, maxPerRevision }) {
+  const policy = syntheticPolicy(); const repository = new InMemoryQualityRepository(maxPerRevision ? { maxPerRevision } : undefined);
   const env = { CREATIVE_QUALITY_GATE_ENABLED: 'true', CREATIVE_QUALITY_POLICY_VERSION: policy.version, CREATIVE_QUALITY_POLICY_SHA256: policyDigest(policy), ...(blockingAuthorisation ? { CREATIVE_QUALITY_BLOCKING_AUTHORISED: blockingAuthorisation } : {}) };
   const service = createQualityService({ env, policy, repository, clock: now, newId, evidenceKey: HARNESS_KEY });
   return { service, repository, policy, buildEvidence: (subject, over, scope, revisionId) => buildEvidence(policy, subject, over, scope, revisionId), policyDigest: policyDigest(policy) };
