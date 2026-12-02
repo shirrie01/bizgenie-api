@@ -40,7 +40,7 @@ test('expiry: past or unparsable expires_at denies; future allows; exactly now d
 test('people present without consent_ref is denied to a provider; with consent it passes', () => {
   assert.equal(d(asset({ people_present: true })).reason, 'CONSENT_MISSING'); assert.equal(d(asset({ people_present: true, consent_ref: 'C-1' })).allowed, true);
 });
-test('legacy rows (no C5 field) keep today\'s behaviour: same tenant, ready, allowed', () => { assert.deepEqual(d(asset()), { allowed: true, reason: null }); });
+test('legacy rows (no C5 field) keep today\'s behaviour: same tenant, ready, allowed, now with an explicit LEGACY_NO_RIGHTS_FIELDS diagnostic', () => { assert.deepEqual(d(asset()), { allowed: true, reason: null, diagnostics: ['LEGACY_NO_RIGHTS_FIELDS'] }); });
 test('fails closed on unknown enumerations, destinations, bad assets and a bad clock', () => {
   assert.equal(d(asset({ use_scope: 'public' })).reason, 'USE_SCOPE_UNKNOWN'); assert.equal(d(asset({ rights_basis: 'public_domain' })).reason, 'RIGHTS_BASIS_UNKNOWN');
   assert.equal(d(asset(), { kind: 'cdn', tenant_id: 'tenant_a' }).reason, 'DESTINATION_UNKNOWN'); assert.equal(decideRelease({ asset: asset(), now: NOW }).reason, 'DESTINATION_UNKNOWN');
@@ -72,4 +72,27 @@ test('allowedUsesForIntake withholds only *.generate.reference when the intake i
   for (const i of [{ use_scope: 'reference_only' }, { rights_basis: 'reference_only' }, { expires_at: new Date(NOW.getTime()) }, { people_present: true }, { rights_basis: 'owned' }, { use_scope: 'zzz' }]) assert.deepEqual(f(i), ['campaign.preview'], JSON.stringify(i));
   assert.deepEqual(f({}), uses); assert.deepEqual(f({ rights_basis: 'owned', people_present: false }), uses); assert.deepEqual(f({ people_present: true, consent_ref: 'C-1' }), uses);
   assert.deepEqual(allowedUsesForIntake({ intake: { tenant_id: 't', use_scope: 'reference_only' }, allowedUses: undefined, now: NOW }), ['campaign.preview']);
+});
+
+test('CD-3 (m-C2) MEDIA_RELEASE_REQUIRE_C5: default OFF keeps the legacy release (with diagnostics); ON denies a request with no C5 rights fields; declared rows are unaffected', () => {
+  const { requireC5FromEnv, LEGACY_NO_RIGHTS_FIELDS, providerReleaseSql, allowedUsesForIntake } = require('../src/reference-studio/referenceGuard');
+  assert.equal(LEGACY_NO_RIGHTS_FIELDS, 'LEGACY_NO_RIGHTS_FIELDS');
+  for (const [env, on] of [[{}, false], [{ MEDIA_RELEASE_REQUIRE_C5: 'false' }, false], [{ MEDIA_RELEASE_REQUIRE_C5: 'TRUE' }, false], [{ MEDIA_RELEASE_REQUIRE_C5: '1' }, false], [{ MEDIA_RELEASE_REQUIRE_C5: 'true' }, true], [undefined, false]]) assert.equal(requireC5FromEnv(env), on, JSON.stringify(env));
+  const off = (a, dest = provider) => decideRelease({ asset: a, destination: dest, now: NOW, requireC5: false }), on = (a, dest = provider) => decideRelease({ asset: a, destination: dest, now: NOW, requireC5: true });
+  assert.deepEqual(off(asset()), { allowed: true, reason: null, diagnostics: ['LEGACY_NO_RIGHTS_FIELDS'] });
+  assert.deepEqual(on(asset()), { allowed: false, reason: 'LEGACY_NO_RIGHTS_FIELDS' });
+  // anything that declares a fact (including people_present alone) is not legacy: same decision either way, no diagnostics
+  for (const a of [asset({ people_present: false }), asset({ rights_basis: 'owned', people_present: false }), asset({ source_kind: 'upload', people_present: false })]) { assert.deepEqual(on(a), { allowed: true, reason: null }); assert.deepEqual(off(a), { allowed: true, reason: null }); }
+  assert.equal(on(asset({ rights_basis: 'owned' })).reason, 'PEOPLE_UNDECLARED'); assert.equal(on(asset({ use_scope: 'reference_only' })).reason, 'REFERENCE_ONLY');
+  // the flag only concerns provider release: analysis and tenant_member stay allowed for legacy rows, other tenants stay denied
+  assert.equal(on(asset(), { kind: 'analysis', tenant_id: 'tenant_a' }).allowed, true); assert.equal(on(asset(), { kind: 'tenant_member', tenant_id: 'tenant_a' }).allowed, true); assert.equal(on(asset(), { kind: 'generation_provider', tenant_id: 'tenant_b' }).reason, 'CROSS_TENANT');
+  // the env var is read per call: the default of decideRelease follows process.env.MEDIA_RELEASE_REQUIRE_C5
+  const prev = process.env.MEDIA_RELEASE_REQUIRE_C5;
+  try { delete process.env.MEDIA_RELEASE_REQUIRE_C5; assert.equal(d(asset()).allowed, true); process.env.MEDIA_RELEASE_REQUIRE_C5 = 'true'; assert.deepEqual(d(asset()), { allowed: false, reason: 'LEGACY_NO_RIGHTS_FIELDS' });
+    assert.deepEqual(allowedUsesForIntake({ intake: { tenant_id: 'tenant_a' }, allowedUses: ['campaign.preview', 'image.generate.reference'], now: NOW }), ['campaign.preview'], 'insert-time withholding follows the flag');
+    assert.ok(providerReleaseSql('i', '$1').includes("is not null)")); }
+  finally { if (prev === undefined) delete process.env.MEDIA_RELEASE_REQUIRE_C5; else process.env.MEDIA_RELEASE_REQUIRE_C5 = prev; }
+  assert.deepEqual(allowedUsesForIntake({ intake: { tenant_id: 'tenant_a' }, allowedUses: ['image.generate.reference'], now: NOW }), ['image.generate.reference'], 'flag off: legacy intake keeps the right');
+  const offSql = providerReleaseSql('i', '$7', { requireC5: false }), onSql = providerReleaseSql('i', '$7', { requireC5: true });
+  assert.ok(onSql.startsWith(offSql.slice(0, -2)) && onSql.length > offSql.length); assert.equal(providerReleaseSql('i', '$7', { requireC5: undefined }), offSql);
 });

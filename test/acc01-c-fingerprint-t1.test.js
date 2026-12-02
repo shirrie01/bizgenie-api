@@ -55,44 +55,42 @@ const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), 
 const input = { bytes: MP4, asset_ref: { asset_id: '22222222-2222-4222-8222-222222222222', sha256: 'a'.repeat(64) }, scope: { tenant_id: 't', project_id: 'p', brand_id: 'b' } };
 const CFG = { maxBytes: 1024 * 1024, maxDurationSeconds: 120 };
 const NOW = () => new Date('2026-12-02T12:00:00Z');
+const FAKE_BWRAP = '/usr/bin/bwrap';
+// fakes: a port whose run() stands in for hardenedSandbox.run (the classification and argv[0] guard of the real run() are exercised separately below with real child processes).
 function fakes({ probe = { ok: true, info: PROBE }, behave = {} } = {}) {
-  const calls = { spawn: [], probe: [], copy: [] };
+  const calls = { run: [], probe: [], copy: [] };
   const port = {
     writeImmutableCopy: async (dir, bytes, max) => { calls.copy.push(max); return realPort.writeImmutableCopy(dir, bytes, max); },
     readRegularOutput: realPort.readRegularOutput,
     probeHardened: async (o) => { calls.probe.push(o); return typeof probe === 'function' ? probe(o) : probe; },
-    buildSandboxArgs: ({ inputs, outputDir, command }) => ['SANDBOX', outputDir, ...inputs.flat(), '--', ...command],
-  };
-  const spawn = (cmd, argv, opts) => {
-    calls.spawn.push({ cmd, argv, opts });
-    if (behave.throwOnSpawn) throw new Error('EAGAIN');
-    const child = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => { child.killed = true; setImmediate(() => child.emit('close', null, 'SIGKILL')); };
-    const outDir = argv[argv.indexOf('SANDBOX') + 1], name = argv.join(' ').includes('scene,') ? 'scenes' : argv.join(' ').includes('ebur128') ? 'loudness' : 'palette';
-    setImmediate(() => {
-      if (behave.hang) return;
-      if (behave.error) return child.emit('error', new Error('x'));
-      if (behave.stderr) child.stderr.emit('data', behave.stderr);
+    buildSandboxArgs: (o) => realPort.buildSandboxArgs({ ...o, bwrap: FAKE_BWRAP }),
+    run: async (o) => {
+      calls.run.push(o); if (behave.throwOnSpawn) throw new Error('EAGAIN');
+      const joined = o.argv.join(' '), name = joined.includes('scene,') ? 'scenes' : joined.includes('ebur128') ? 'loudness' : 'palette';
+      const outDir = o.watch.dir;
+      if (behave.hang) { await new Promise((r) => setTimeout(r, o.timeoutMs)); return { status: 'limit', code: 124 }; }
+      if (behave.status) return { status: behave.status, code: behave.code ?? 1 };
       const w = behave.write && name in behave.write ? behave.write[name] : { scenes: SCENES, palette: STRIP, loudness: LOUD }[name];
-      if (w !== null && behave.code === undefined) fs.writeFileSync(path.join(outDir, T1.PASSES[name].out), w);
-      child.emit('close', behave.code ?? 0, behave.signal ?? null);
-    });
-    return child;
+      if (w !== null && behave.plant === undefined) fs.writeFileSync(path.join(outDir, T1.PASSES[name].out), w);
+      if (behave.plant) { fs.writeFileSync(path.join(outDir, 'secret'), 'x'.repeat(10)); fs.symlinkSync(path.join(outDir, 'secret'), path.join(outDir, 'scenes.txt')); }
+      return { status: 'ok', code: 0 };
+    },
   };
-  return { port, spawn, calls };
+  return { port, calls };
 }
-const run = (f, over = {}, cfg = CFG) => T1.extractFingerprintT1(input, cfg, { port: f.port, spawn: f.spawn, now: NOW, ...over });
+const run = (f, over = {}, cfg = CFG) => T1.extractFingerprintT1(input, cfg, { port: f.port, now: NOW, ...over });
 
 test('orchestration: a valid clip yields a schema-valid, deterministic fingerprint; every tool pass is wrapped by the sandbox helper and prlimit', async () => {
   const f = fakes(); const a = await run(f), b = await run(fakes());
   assert.deepEqual(a, b); assert.equal(CreativeFingerprintV1.safeParse(a).success, true);
   assert.equal(a.features.scene_count.value, 3); assert.equal(a.features.audio.value.integrated_loudness_lufs, -21.766); assert.equal(a.extractor.tier, 'T1');
-  assert.equal(f.calls.spawn.length, 3);
-  for (const s of f.calls.spawn) { assert.equal(s.cmd, '/usr/bin/prlimit'); assert.equal(s.opts.shell, false); assert.ok(s.argv.includes('SANDBOX')); assert.ok(s.argv.indexOf('/usr/bin/ffmpeg') > s.argv.indexOf('SANDBOX')); assert.deepEqual(Object.keys(s.opts.env).sort(), ['LANG', 'LC_ALL', 'PATH']); }
+  assert.equal(f.calls.run.length, 3);
+  for (const s of f.calls.run) { assert.equal(s.argv[0], '/usr/bin/bwrap'); assert.ok(s.argv.includes('--unshare-all') && s.argv.includes('--assert-userns-disabled')); assert.ok(s.argv.indexOf('/usr/bin/ffmpeg') > s.argv.indexOf('--')); assert.equal(s.limits.fileSize, 4 * 1024 * 1024); assert.equal(s.watch.maxEntries, 8); assert.ok(s.argv.includes(s.watch.dir)); }
   assert.equal(f.calls.probe[0].isolation, undefined); assert.equal('ffprobe' in f.calls.probe[0], false);
 });
 test('a clip without audio skips the loudness pass', async () => {
   const f = fakes({ probe: { ok: true, info: { ...PROBE, streams: [PROBE.streams[0]] } } }); const fp = await run(f);
-  assert.equal(f.calls.spawn.length, 2); assert.equal(fp.features.audio.value.has_audio, false);
+  assert.equal(f.calls.run.length, 2); assert.equal(fp.features.audio.value.has_audio, false);
 });
 test('no cuts: an empty scene file is a valid single-scene result', async () => { const fp = await run(fakes({ behave: { write: { scenes: '' } } })); assert.deepEqual(fp.features.scene_durations_seconds.value, [6]); });
 test('every tool failure fails closed with a stable code and never returns a partial fingerprint', async () => {
@@ -101,39 +99,32 @@ test('every tool failure fails closed with a stable code and never returns a par
     ['probe invalid', fakes({ probe: { invalid: true } }), 'FINGERPRINT_INPUT_INVALID'],
     ['probe garbage', fakes({ probe: { ok: true, info: { streams: 'x' } } }), 'FINGERPRINT_INPUT_INVALID'],
     ['spawn throws', fakes({ behave: { throwOnSpawn: true } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
-    ['spawn error event', fakes({ behave: { error: true } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
-    ['bwrap namespace denial', fakes({ behave: { stderr: 'bwrap: No permissions to create new namespace', code: 1 } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
-    ['m-C-regex: a hostile tool printing the words mid-stream is invalid input, not a retryable 503', fakes({ behave: { stderr: 'x\nbwrap: pretend\nmore', code: 1 } }), 'FINGERPRINT_INPUT_INVALID'],
-    ['tool missing (127)', fakes({ behave: { code: 127 } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
-    ['ffmpeg non-zero exit', fakes({ behave: { code: 1 } }), 'FINGERPRINT_INPUT_INVALID'],
-    ['killed by signal', fakes({ behave: { signal: 'SIGKILL', code: null } }), 'FINGERPRINT_INPUT_INVALID'],
+    ['sandbox unavailable', fakes({ behave: { status: 'unavailable' } }), 'FINGERPRINT_SANDBOX_UNAVAILABLE'],
+    ['ffmpeg non-zero exit', fakes({ behave: { status: 'invalid' } }), 'FINGERPRINT_INPUT_INVALID'],
+    ['killed / over the output budget', fakes({ behave: { status: 'limit' } }), 'FINGERPRINT_INPUT_INVALID'],
     ['output missing', fakes({ behave: { write: { scenes: null } } }), 'FINGERPRINT_INPUT_INVALID'],
     ['palette output wrong size', fakes({ behave: { write: { palette: Buffer.alloc(100) } } }), 'FINGERPRINT_INPUT_INVALID'],
   ];
   for (const [name, f, code] of cases) { await assert.rejects(run(f), (e) => e.code === code, name); }
 });
 test('timeout kills the child and fails closed', async () => { const f = fakes({ behave: { hang: true } }); await assert.rejects(run(f, { timeoutMs: 20 }), { code: 'FINGERPRINT_INPUT_INVALID' }); });
-test('a symlink planted in the output directory is refused', async () => {
-  const f = fakes(); const orig = f.spawn;
-  f.spawn = (cmd, argv, o) => { const outDir = argv[argv.indexOf('SANDBOX') + 1]; fs.writeFileSync(path.join(outDir, 'secret'), 'x'.repeat(10)); fs.symlinkSync(path.join(outDir, 'secret'), path.join(outDir, 'scenes.txt')); const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 0, null)); return c; };
-  await assert.rejects(run(f), { code: 'FINGERPRINT_INPUT_INVALID' }); assert.ok(orig);
-});
+test('a symlink planted in the output directory is refused', async () => { await assert.rejects(run(fakes({ behave: { plant: true } })), { code: 'FINGERPRINT_INPUT_INVALID' }); });
 test('limits and configuration are enforced before any tool runs; there is no default cap', async () => {
   const f = fakes();
   await assert.rejects(run(f, {}, { maxBytes: 10, maxDurationSeconds: 120 }), { code: 'FINGERPRINT_INPUT_INVALID' });
   await assert.rejects(run(fakes({ probe: { ok: true, info: { ...PROBE, format: { ...PROBE.format, duration: '121' } } } }), {}, CFG), { code: 'FINGERPRINT_INPUT_TOO_LONG' });
-  for (const cfg of [undefined, {}, { maxBytes: 100 }, { maxDurationSeconds: 10 }, { maxBytes: 100, maxDurationSeconds: 100000 }, { maxBytes: -1, maxDurationSeconds: 5 }]) await assert.rejects(T1.extractFingerprintT1(input, cfg, { port: f.port, spawn: f.spawn }), TypeError);
-  for (const bytes of [Buffer.alloc(0), Buffer.from('not an mp4 at all'), 'x', null]) await assert.rejects(T1.extractFingerprintT1({ ...input, bytes }, CFG, { port: f.port, spawn: f.spawn }), { code: 'FINGERPRINT_INPUT_INVALID' });
-  assert.equal(f.calls.spawn.length, 0);
+  for (const cfg of [undefined, {}, { maxBytes: 100 }, { maxDurationSeconds: 10 }, { maxBytes: 100, maxDurationSeconds: 100000 }, { maxBytes: -1, maxDurationSeconds: 5 }]) await assert.rejects(T1.extractFingerprintT1(input, cfg, { port: f.port }), TypeError);
+  for (const bytes of [Buffer.alloc(0), Buffer.from('not an mp4 at all'), 'x', null]) await assert.rejects(T1.extractFingerprintT1({ ...input, bytes }, CFG, { port: f.port }), { code: 'FINGERPRINT_INPUT_INVALID' });
+  assert.equal(f.calls.run.length, 0);
 });
 test('the scratch directory is removed on success and on failure', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-root-')); await run(fakes(), { tmpRoot: root }); await assert.rejects(run(fakes({ behave: { code: 1 } }), { tmpRoot: root })); assert.deepEqual(fs.readdirSync(root), []);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-root-')); await run(fakes(), { tmpRoot: root }); await assert.rejects(run(fakes({ behave: { status: 'invalid' } }), { tmpRoot: root })); assert.deepEqual(fs.readdirSync(root), []);
 });
 test('structure: the port is the only door and the extractor has no local/unsandboxed mode and no network, shell or eval', () => {
   const src = fs.readFileSync(path.join(__dirname, '../src/reference-studio/fingerprintT1.js'), 'utf8').split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
   assert.ok(!/ffmpegHybridCompositor/.test(src)); assert.ok(!/isolation|unsandboxed|allowLocal|execFile|(?<![.\w])exec\(|execSync|spawnSync|fetch\(|https?:\/\/|eval\(|new Function/i.test(src.replace(/NO local or unsandboxed mode/g, '')));
-  assert.deepEqual(Object.keys(realPort).sort(), ['buildSandboxArgs', 'probeHardened', 'readRegularOutput', 'writeImmutableCopy']);
-  const portSrc = fs.readFileSync(path.join(__dirname, '../src/reference-studio/sandboxPort.js'), 'utf8'); assert.match(portSrc, /ffmpegHybridCompositor/);
+  assert.deepEqual(Object.keys(realPort).sort(), ['buildSandboxArgs', 'probeHardened', 'readRegularOutput', 'run', 'writeImmutableCopy']);
+  const portSrc = fs.readFileSync(path.join(__dirname, '../src/reference-studio/sandboxPort.js'), 'utf8'); assert.match(portSrc, /media\/hardenedSandbox/); assert.ok(!/\bspawn\b|child_process/.test(portSrc.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')));
   assert.equal(Object.isFrozen(realPort), true);
 });
 test('the pass argument lists are fixed: file-protocol only, forced mov demuxer, no network protocol, outputs only under /out', () => {
@@ -149,4 +140,41 @@ test('real sandbox (runs only where bubblewrap is usable): a synthetic 3-colour 
   const fp = await T1.extractFingerprintT1({ ...input, bytes: fs.readFileSync(f) }, CFG);
   assert.equal(fp.features.scene_count.value, 3); assert.deepEqual(fp.features.scene_durations_seconds.value, [2, 2, 2]); assert.equal(fp.features.cuts_per_minute.value, 20);
   assert.equal(fp.features.audio.value.has_audio, true); assert.ok(fp.features.audio.value.integrated_loudness_lufs < 0 && fp.features.audio.value.integrated_loudness_lufs > -60);
+});
+
+// ---- CD-3: the port is the C1 helper (argv pin, real run() classification with fake bwrap/prlimit programs, no production test port) ----
+test('CD-3 literal argv pin: the port builds exactly the pre-migration hardening argv (read-only /in, one writable /out, 4 MiB /tmp, nobody, no network/userns)', () => {
+  const argv = realPort.buildSandboxArgs({ inputs: [['/tmp/fp/dir/src.mp4', '/in/src.mp4']], outputDir: '/tmp/fp/out', command: ['/usr/bin/ffmpeg', '-i', '/in/src.mp4'] });
+  assert.deepEqual(argv, ['/usr/bin/bwrap', '--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534',
+    '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--ro-bind', '/etc/alternatives', '/etc/alternatives', '--proc', '/proc', '--dev', '/dev', '--size', '4194304', '--tmpfs', '/tmp',
+    '--dir', '/in', '--dir', '/out', '--ro-bind', '/tmp/fp/dir/src.mp4', '/in/src.mp4', '--bind', '/tmp/fp/out', '/out', '--chdir', '/out', '--clearenv', '--setenv', 'LANG', 'C', '--setenv', 'LC_ALL', 'C', '--', '/usr/bin/ffmpeg', '-i', '/in/src.mp4']);
+});
+test('CD-3 runPass goes through run(): a non-bubblewrap argv is refused as unavailable and no host process starts', async () => {
+  const marker = path.join(os.tmpdir(), 'cd3-host-ran-' + process.pid); fs.rmSync(marker, { force: true });
+  const r = await T1.runPass(['/bin/sh', '-c', `touch ${marker}`], { run: realPort.run, timeoutMs: 2000 });
+  assert.deepEqual(r, { status: 'unavailable' }); assert.equal(fs.existsSync(marker), false);
+  assert.deepEqual(await T1.runPass(['/usr/bin/bwrap'], { run: async () => { throw new Error('x'); }, timeoutMs: 1 }), { status: 'unavailable' });
+});
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cd3-fake-')); const prl = path.join(dir, 'prlimit');
+  fs.writeFileSync(prl, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+  const fakeBwrap = (name, body) => { const f = path.join(dir, name); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); return f; };
+  const viaRun = async (bw, extra = {}) => { const out = fs.mkdtempSync(path.join(dir, 'o-')); return T1.runPass([bw, '--', 'x'], { run: (o) => realPort.run({ ...o, bwrap: bw, prlimit: prl }), timeoutMs: 5000, watch: { dir: out, maxBytes: 100, maxEntries: 2 }, ...extra }); };
+  test('CD-3 real hardenedSandbox.run classification through the port: setup line -> unavailable; hostile words mid-stream -> invalid; tool failure -> invalid; success -> ok', async () => {
+    assert.equal((await viaRun(fakeBwrap('denied', 'echo "bwrap: No permissions to create new namespace" >&2; exit 1'))).status, 'unavailable');
+    assert.equal((await viaRun(fakeBwrap('hostile', 'printf "x\\nbwrap: pretend\\nmore" >&2; exit 1'))).status, 'invalid');
+    assert.equal((await viaRun(fakeBwrap('fail', 'exit 3'))).status, 'invalid');
+    assert.equal((await viaRun(fakeBwrap('ok', 'exit 0'))).status, 'ok');
+    assert.equal((await viaRun(fakeBwrap('missing', 'exit 127'))).status, 'unavailable');
+  });
+  test('CD-3 the output watcher kills a sandbox that floods the writable directory (budget 100 bytes / 2 entries)', async () => {
+    const out = fs.mkdtempSync(path.join(dir, 'flood-')); const bw = fakeBwrap('flood', `i=0; while [ $i -lt 400 ]; do head -c 4096 /dev/zero > "${out}/f$i"; i=$((i+1)); sleep 0.01; done; exit 0`);
+    const r = await T1.runPass([bw, '--', 'x'], { run: (o) => realPort.run({ ...o, bwrap: bw, prlimit: prl }), timeoutMs: 15000, watch: { dir: out, maxBytes: 100, maxEntries: 2 } });
+    assert.equal(r.status, 'invalid'); assert.ok(fs.readdirSync(out).length < 400);
+  });
+}
+test('CD-3 an injected test port is refused when NODE_ENV=production; the real port is unaffected', async () => {
+  const prev = process.env.NODE_ENV; process.env.NODE_ENV = 'production';
+  try { await assert.rejects(run(fakes()), (e) => e instanceof TypeError && e.message === 'FINGERPRINT_TEST_PORT_FORBIDDEN_IN_PRODUCTION'); }
+  finally { if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev; }
 });

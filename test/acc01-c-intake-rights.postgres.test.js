@@ -75,6 +75,18 @@ const A = { kind: 'customer', auth_user_id: '11111111-1111-4111-8111-11111111111
       assert.equal(loaded, expected, 'loader ' + JSON.stringify(o)); assert.equal(quoted, expected, 'quote ' + JSON.stringify(o));
     }
   });
+  // CD-3 (m-C2): MEDIA_RELEASE_REQUIRE_C5 on/off, SQL twin vs decideRelease on a real database.
+  it('CD-3: providerReleaseSql(requireC5) agrees with decideRelease(requireC5) for legacy and declared rows', async () => {
+    const { providerReleaseSql, decideRelease } = require('../src/reference-studio/referenceGuard'); const NOW = new Date('2026-12-02T12:00:00.000Z');
+    for (const o of [{}, { people_present: false }, { rights_basis: 'owned', people_present: false }, { rights_basis: 'owned' }, { source_kind: 'upload' }, { use_scope: 'reference_only' }]) {
+      const id = randomUUID(); await insert({ asset_id: id, storage_key: 'k/' + id, ...o }); await pool.query("update customer_media_intakes set state='quarantined',generation='1',sha256=$2 where asset_id=$1", [id, 'a'.repeat(64)]); await pool.query("update customer_media_intakes set state='ready' where asset_id=$1", [id]);
+      const stored = (await pool.query('select * from customer_media_intakes where asset_id=$1', [id])).rows[0];
+      for (const requireC5 of [false, true]) {
+        const sql = (await pool.query(`select ${providerReleaseSql('i', '$1', { requireC5 })} ok from customer_media_intakes i where i.asset_id=$2`, [NOW, id])).rows[0].ok;
+        assert.equal(sql, decideRelease({ asset: stored, destination: { kind: 'generation_provider', tenant_id: 'tenant_a' }, now: NOW, requireC5 }).allowed, JSON.stringify({ o, requireC5 }));
+      }
+    }
+  });
   it('C-2: the predicate is valid and fails closed on a database where the C5 columns do not exist (pre-migration shape)', async () => {
     const { providerReleaseSql } = require('../src/reference-studio/referenceGuard');
     const r = await pool.query(`select ${providerReleaseSql('i', '$1')} ok from (select 'x'::text asset_id, 'ready'::text state) i`, [new Date()]); assert.equal(r.rows[0].ok, true);

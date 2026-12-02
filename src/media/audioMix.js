@@ -8,7 +8,8 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const port = require('./stillSandboxPort');
 const { AudioInspector, audioKind } = require('./audioInspection');
-const { resolveAssetLicence, AudioLicenceError } = require('./audioLicence');
+const { resolveAssetLicence, assertProductionLicenceResolver, AudioLicenceError } = require('./audioLicence');
+const { snapshotInput } = require('./inputSnapshot');
 const { fail, MiB } = port;
 
 const LIMITS = Object.freeze({ inputBytes: 5 * MiB, outputBytes: 16 * MiB, maxSeconds: 60, minSeconds: 0.5, maxSfx: 4, timeoutMs: 60000, cpuSeconds: 60, addressSpace: 2048 * MiB });
@@ -18,7 +19,9 @@ const num = (v, lo, hi, code, d) => { const x = v === undefined ? d : v; if (typ
 const KEYS = ['narration', 'music', 'sfx', 'duration_seconds', 'music_gain_db', 'sfx_gain_db', 'duck'];
 
 // async since D-2: every stem's licence is resolved by the injected server-side resolver and bound to the SHA-256 of the exact bytes that will be mixed (review M-D1).
-async function validateMix(req, licenceOptions) {
+async function validateMix(rawReq, licenceOptions) {
+  // CD-3 (review MINOR-1): the request is read ONCE, synchronously, before any await. The size check, the kind check, the SHA-256 and the mixed bytes all come from this snapshot, so a getter on `audio` cannot pass the 5 MiB limit with one value and deliver another.
+  const req = rawReq && typeof rawReq === 'object' ? snapshotInput(rawReq, () => fail('AUDIO_MIX_INVALID')) : rawReq;
   if (!req || typeof req !== 'object' || Array.isArray(req) || Object.keys(req).some((k) => !KEYS.includes(k))) fail('AUDIO_MIX_INVALID');
   const duration = num(req.duration_seconds, LIMITS.minSeconds, LIMITS.maxSeconds, 'AUDIO_MIX_INVALID'); if (req.duration_seconds === undefined) fail('AUDIO_MIX_INVALID');
   const stems = [];
@@ -54,6 +57,7 @@ class AudioMixer {
     if (!['bubblewrap', 'local'].includes(isolation) || (isolation === 'local' && allowUnsandboxedForTests !== true)) throw new TypeError('AUDIO_SANDBOX_REQUIRED');
     if (![bwrap, prlimit, ffmpeg, ffprobe].every((x) => typeof x === 'string' && /^\/[A-Za-z0-9/_.-]+$/.test(x))) throw new TypeError('AUDIO_TOOL_PATH_INVALID');
     if (licenceResolver !== undefined && typeof licenceResolver !== 'function') throw new TypeError('AUDIO_LICENCE_RESOLVER_INVALID');
+    assertProductionLicenceResolver(licenceResolver, licenceOptions); // production: stored-metadata resolver only, no fixture licences (CD-3)
     this.inspector = new AudioInspector({ bwrap, prlimit, ffmpeg, ffprobe, isolation, allowUnsandboxedForTests, spawn });
     Object.assign(this, { id: 'ffmpeg.audiomix.v1', bwrap, prlimit, ffmpeg, isolation, licenceOptions: { ...licenceOptions, resolver: licenceResolver }, timeoutMs, maxConcurrent, spawn, lufsTolerance, active: 0 });
   }
