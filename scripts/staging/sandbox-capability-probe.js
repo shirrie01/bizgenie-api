@@ -28,6 +28,10 @@ const TOOL_STEPS = [
   ['t2_ffprobe_version_inside', [BWRAP, ...PROD, ...FS, ...TAIL, '/usr/bin/ffprobe', '-version']],
   ['t3_ffmpeg_version_inside', [BWRAP, ...PROD, ...FS, ...TAIL, '/usr/bin/ffmpeg', '-version']],
   ['t4_prlimit_ffprobe_version_inside', [...PRLIMIT, BWRAP, ...PROD, ...FS, ...TAIL, '/usr/bin/ffprobe', '-version']],
+  // Candidate remedy (read-only bind of the alternatives symlink directory that Debian shared libraries such as libblas resolve through): measured, not applied anywhere.
+  ['c1_ffprobe_with_etc_alternatives', [BWRAP, ...PROD, ...FS, '--ro-bind', '/etc/alternatives', '/etc/alternatives', ...TAIL, '/usr/bin/ffprobe', '-version']],
+  ['c2_ffmpeg_with_etc_alternatives', [BWRAP, ...PROD, ...FS, '--ro-bind', '/etc/alternatives', '/etc/alternatives', ...TAIL, '/usr/bin/ffmpeg', '-version']],
+  ['c3_prlimit_ffprobe_with_etc_alternatives', [...PRLIMIT, BWRAP, ...PROD, ...FS, '--ro-bind', '/etc/alternatives', '/etc/alternatives', ...TAIL, '/usr/bin/ffprobe', '-version']],
 ];
 function facts() {
   const st = read('/proc/self/status') || ''; const field = (k) => ((st.match(new RegExp(`^${k}:\\s*(.*)$`, 'm')) || [])[1] || '').trim();
