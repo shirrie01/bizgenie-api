@@ -1,5 +1,6 @@
 // Isolated local byte inspection. Not wired into routes, profile registration or approval.
 const { spawn } = require("node:child_process");
+const { mkdtempExact, writeFileExact } = require('./exactFs');
 const { createHash } = require("node:crypto");
 const { mkdtemp, writeFile, chmod, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
@@ -80,11 +81,10 @@ function createVideoInspector({ executable = "/usr/bin/ffprobe", timeoutMs = lim
     try {
       // Snapshot the caller's buffer before any await; mutation cannot change inspected bytes or digest.
       bytes = Buffer.from(bytes);
-      directory = await mkdtemp(path.join(tmpdir(), "bg-video-inspect-"));
+      directory = await mkdtempExact(path.join(tmpdir(), "bg-video-inspect-"), 0o700);
       const filename = path.join(directory, "asset.mp4");
-      await writeFile(filename, bytes, { flag: "wx", mode: 0o600 });
+      await writeFileExact(filename, bytes, isolation === "bubblewrap" ? 0o444 : 0o600);
       // The 0700 parent remains private on the host; the isolated nobody uid gets a readonly bind of this file only.
-      if (isolation === "bubblewrap") await chmod(filename, 0o444);
       if (signal?.aborted) return result("unavailable", "CANCELLED");
       const execution = await new Promise(resolve => {
         let child, chunks = [], length = 0, stopReason, diagnostic = "";

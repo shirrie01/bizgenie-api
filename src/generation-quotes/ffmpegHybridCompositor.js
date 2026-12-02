@@ -6,6 +6,7 @@
 // Security model: no shell; argv only; a fixed minimal environment; only a real ISO MP4 reaches ffmpeg (forced mov demuxer, file protocol only); caption text goes through text files, never into filter syntax;
 // every number is validated and re-formatted before it reaches a filter; resource limits via prlimit; output re-probed (codec, size, duration) before it is returned.
 const { mkdtemp, mkdir, writeFile, open, lstat, realpath, rm, chmod } = require('node:fs/promises');
+const { mkdirExact, mkdtempExact, writeFileExact } = require('../media/exactFs');
 const { constants: FS } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
@@ -236,11 +237,11 @@ class FfmpegHybridCompositor {
     if (this.#active >= this.maxConcurrent) fail('COMPOSITOR_BUSY', 503);
     this.#active += 1; let dir;
     try {
-      dir = await mkdtemp(path.join(tmpdir(), 'bg-hybrid-')); await chmod(dir, 0o700); const outDir = path.join(dir, 'out'); await mkdir(outDir, { mode: 0o777 });
+      dir = await mkdtempExact(path.join(tmpdir(), 'bg-hybrid-'), 0o700); const outDir = path.join(dir, 'out'); await mkdirExact(outDir, 0o777);
       const fontReal = await realpath(this.fontFile).catch(() => null); if (!fontReal || !this.fontRoots.some((r) => fontReal.startsWith(r)) || !/\.(?:ttf|otf)$/.test(fontReal)) fail('COMPOSITOR_FONT_INVALID', 503);
       const host = { source: path.join(dir, 'source.mp4'), clips: plan.clips ? plan.clips.map((_, i) => path.join(dir, `clip-${i}.mp4`)) : null, image: path.join(dir, `card.${plan.imageKind || 'png'}`), hero: path.join(dir, 'hero.png'), audio: path.join(dir, `voice.${plan.voiceKind || 'wav'}`), font: fontReal, captions: plan.captions.map((_, i) => path.join(dir, `caption-${i}.txt`)) };
-      const W0 = { mode: 0o444, flag: 'wx' }; if (plan.clips) { for (let i = 0; i < plan.clips.length; i++) await writeFile(host.clips[i], plan.clips[i], W0); } else await writeFile(host.source, source, W0); if (plan.image) await writeFile(host.image, plan.image, W0); if (plan.hero) await writeFile(host.hero, plan.hero.image, W0); if (plan.voiceover) await writeFile(host.audio, plan.voiceover, W0);
-      for (let i = 0; i < plan.captions.length; i++) await writeFile(host.captions[i], plan.captions[i].text, { mode: 0o444, flag: 'wx', encoding: 'utf8' });
+      const W = (f, d, enc) => writeFileExact(f, d, 0o444, enc); if (plan.clips) { for (let i = 0; i < plan.clips.length; i++) await W(host.clips[i], plan.clips[i]); } else await W(host.source, source); if (plan.image) await W(host.image, plan.image); if (plan.hero) await W(host.hero, plan.hero.image); if (plan.voiceover) await W(host.audio, plan.voiceover);
+      for (let i = 0; i < plan.captions.length; i++) await W(host.captions[i], plan.captions[i].text, 'utf8');
       const sandboxed = this.isolation === 'bubblewrap';
       const inner = sandboxed ? { source: '/in/source.mp4', clips: plan.clips ? plan.clips.map((_, i) => `/in/clip-${i}.mp4`) : null, image: `/in/card.${plan.imageKind || 'png'}`, hero: '/in/hero.png', audio: `/in/voice.${plan.voiceKind || 'wav'}`, font: '/in/font.ttf', captions: plan.captions.map((_, i) => `/in/caption-${i}.txt`), output: '/out/output.mp4' } : { ...host, font: fontReal, output: path.join(outDir, 'output.mp4') };
       const ff = [this.ffmpeg, ...buildFfmpegArgs(plan, inner, { fontFile: sandboxed ? '/in/font.ttf' : fontReal })];

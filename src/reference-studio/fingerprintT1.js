@@ -5,6 +5,7 @@
 // There is NO local or unsandboxed mode: if the sandbox is unavailable extraction fails closed with FINGERPRINT_SANDBOX_UNAVAILABLE.
 // Only abstract numbers leave this module: no frames, thumbnails, audio, text or biometric data (the raw RGB strip is 16x16 per sampled second, reduced to a palette and discarded).
 const { mkdtemp, mkdir, lstat, rm } = require('node:fs/promises');
+const { mkdirExact, mkdtempExact } = require('../media/exactFs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const defaultPort = require('./sandboxPort');
@@ -133,14 +134,14 @@ async function extractFingerprintT1({ bytes, asset_ref, scope }, config, deps = 
   if (bytes.length < 12 || bytes.toString('ascii', 4, 8) !== 'ftyp') fail('FINGERPRINT_INPUT_INVALID');
   let dir;
   try {
-    dir = await mkdtemp(path.join(deps.tmpRoot || tmpdir(), 'bg-fp-'));
+    dir = await mkdtempExact(path.join(deps.tmpRoot || tmpdir(), 'bg-fp-'), 0o700);
     const copy = await port.writeImmutableCopy(dir, bytes, config.maxBytes).catch(() => fail('FINGERPRINT_INPUT_INVALID'));
     const probed = await port.probeHardened({ file: copy });
     if (probed.unavailable) fail('FINGERPRINT_SANDBOX_UNAVAILABLE', 503);
     if (!probed.ok) fail('FINGERPRINT_INPUT_INVALID');
     const probe = parseProbe(probed.info);
     if (probe.duration > config.maxDurationSeconds) fail('FINGERPRINT_INPUT_TOO_LONG');
-    const outDir = path.join(dir, 'out'); await mkdir(outDir, { mode: 0o700 });
+    const outDir = path.join(dir, 'out'); await mkdirExact(outDir, 0o700);
     const run = async (name) => {
       const pass = PASSES[name];
       const argv = port.buildSandboxArgs({ inputs: [[copy, '/in/src.mp4']], outputDir: outDir, command: [FFMPEG, ...GUARD, ...pass.args] });

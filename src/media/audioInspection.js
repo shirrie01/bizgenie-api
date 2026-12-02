@@ -3,6 +3,7 @@
 // no-network sandbox with prlimit, bounded output and fail-closed handling. Only RIFF/WAVE and MP3 are accepted. 'local' isolation exists solely for disposable tests (needs allowUnsandboxedForTests).
 // inspect(bytes, checks?) -> { ok, facts, failures[] } where failures are stable codes; unusable input, a sandbox that cannot run and unmeasurable loudness throw.
 const { mkdtemp, rm, chmod } = require('node:fs/promises');
+const { mkdirExact, mkdtempExact, writeFileExact } = require('./exactFs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const port = require('./stillSandboxPort');
@@ -40,7 +41,7 @@ class AudioInspector {
   async inspect(bytes, checks = {}) {
     const kind = audioKind(bytes); if (!kind || bytes.length > LIMITS.bytes) fail('AUDIO_INPUT_INVALID');
     let dir; try {
-      dir = await mkdtemp(path.join(tmpdir(), 'bg-audio-')); await chmod(dir, 0o700);
+      dir = await mkdtempExact(path.join(tmpdir(), 'bg-audio-'), 0o700);
       const copy = await port.writeImmutableCopy(dir, bytes, LIMITS.bytes).catch(() => fail('AUDIO_INPUT_INVALID')); const common = { file: copy, isolation: this.isolation, bwrap: this.bwrap, prlimit: this.prlimit, spawn: this.spawn };
       const pr = await port.probeFileHardened({ ...common, innerName: `audio.${kind}`, formats: 'wav,mp3', ffprobe: this.ffprobe });
       if (pr.unavailable) fail('AUDIO_SANDBOX_UNAVAILABLE', 503); if (!pr.ok) fail('AUDIO_INPUT_INVALID');
