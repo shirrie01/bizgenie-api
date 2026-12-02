@@ -5,7 +5,8 @@
 // with burned-in captions, an optional brand accent bar, an optional product-reference card and an OPTIONAL pre-produced voiceover track. No network, no model call, no text-to-speech here.
 // Security model: no shell; argv only; a fixed minimal environment; only a real ISO MP4 reaches ffmpeg (forced mov demuxer, file protocol only); caption text goes through text files, never into filter syntax;
 // every number is validated and re-formatted before it reaches a filter; resource limits via prlimit; output re-probed (codec, size, duration) before it is returned.
-const { mkdtemp, writeFile, readFile, rm, chmod } = require('node:fs/promises');
+const { mkdtemp, writeFile, open, lstat, realpath, rm, chmod } = require('node:fs/promises');
+const { constants: FS } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
@@ -69,7 +70,7 @@ function buildFfmpegArgs(plan, files, { fontFile }) {
 
 // Pure and exported for tests: the bubblewrap wrapper (no network, no user namespaces inside, read-only inputs, a single writable output directory).
 function buildSandboxArgs({ inputs, outputDir, command }) {
-  const a = ['/usr/bin/bwrap', '--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev', '--size', String(4 * MiB), '--tmpfs', '/tmp', '--dir', '/in', '--dir', '/out'];
+  const a = ['/usr/bin/bwrap', '--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--ro-bind', '/etc/alternatives', '/etc/alternatives', '--proc', '/proc', '--dev', '/dev', '--size', String(4 * MiB), '--tmpfs', '/tmp', '--dir', '/in', '--dir', '/out'];
   for (const [host, inner] of inputs) a.push('--ro-bind', host, inner);
   a.push('--bind', outputDir, '/out', '--chdir', '/out', '--clearenv', '--setenv', 'LANG', 'C', '--setenv', 'LC_ALL', 'C', '--', ...command);
   return a;
@@ -93,13 +94,29 @@ function probe(executable, file, timeoutMs = 15000) {
   });
 }
 
+// Output hardening (BG-CREATIVE-ACTIVATION-01 corrective): the sandboxed process writes into a bound directory, so the host must never follow a link or accept a special file there.
+// Reads only a regular, single-link file opened with O_NOFOLLOW, re-checked by descriptor, and never more than the limit.
+async function readRegularOutput(file, maxBytes) {
+  const before = await lstat(file).catch(() => null); if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size < 1 || before.size > maxBytes) fail('COMPOSITION_OUTPUT_INVALID');
+  let fh; try { fh = await open(file, FS.O_RDONLY | FS.O_NOFOLLOW); } catch { fail('COMPOSITION_OUTPUT_INVALID'); }
+  try { const st = await fh.stat(); if (!st.isFile() || st.nlink !== 1 || st.size !== before.size || st.ino !== before.ino || st.dev !== before.dev) fail('COMPOSITION_OUTPUT_INVALID'); const buf = Buffer.alloc(st.size); const { bytesRead } = await fh.read(buf, 0, st.size, 0); if (bytesRead !== st.size) fail('COMPOSITION_OUTPUT_INVALID'); return buf; } finally { await fh.close(); }
+}
+// Pure: the probed output must be exactly what was requested and nothing else (no extra data/subtitle/attachment streams, MP4 container, H.264 yuv420p at the quoted size and duration).
+function verifyOutputProbe(info, plan) {
+  const streams = info && Array.isArray(info.streams) ? info.streams : []; const v = streams.filter((x) => x.codec_type === 'video'); const a = streams.filter((x) => x.codec_type === 'audio'); const [W, H] = SIZES[plan.ratio]; const dur = Number(info && info.format && info.format.duration);
+  const container = String((info && info.format && info.format.format_name) || '').split(',');
+  return container.includes('mp4') && v.length === 1 && a.length === (plan.voiceover ? 1 : 0) && streams.length === v.length + a.length && v[0].codec_name === 'h264' && v[0].pix_fmt === 'yuv420p' && v[0].width === W && v[0].height === H && Number.isFinite(dur) && Math.abs(dur - plan.duration) <= 0.25;
+}
+const FONT_ROOTS = Object.freeze(['/usr/share/fonts/', '/usr/local/share/fonts/']);
+
 class FfmpegHybridCompositor {
   // isolation 'bubblewrap' is the only production mode. 'local' exists solely for disposable tests and needs allowUnsandboxedForTests: true.
-  constructor({ fontFile, isolation = 'bubblewrap', allowUnsandboxedForTests = false, allowVoiceover = false, textPolicy = null, ffmpeg = '/usr/bin/ffmpeg', ffprobe = '/usr/bin/ffprobe', timeoutMs = LIMITS.timeoutMs, maxConcurrent = 2 } = {}) {
+  constructor({ fontFile, fontRoots = FONT_ROOTS, isolation = 'bubblewrap', allowUnsandboxedForTests = false, allowVoiceover = false, textPolicy = null, ffmpeg = '/usr/bin/ffmpeg', ffprobe = '/usr/bin/ffprobe', timeoutMs = LIMITS.timeoutMs, maxConcurrent = 2 } = {}) {
     if (typeof fontFile !== 'string' || !/^\/[A-Za-z0-9/_.-]+\.(?:ttf|otf)$/.test(fontFile)) throw new TypeError('COMPOSITOR_FONT_REQUIRED');
     if (!['bubblewrap', 'local'].includes(isolation) || (isolation === 'local' && allowUnsandboxedForTests !== true)) throw new TypeError('COMPOSITOR_SANDBOX_REQUIRED');
     if (textPolicy !== null && typeof textPolicy !== 'function') throw new TypeError('COMPOSITOR_TEXT_POLICY_INVALID');
-    Object.assign(this, { id: 'ffmpeg.hybrid.h264.v1', fontFile, isolation, allowVoiceover: allowVoiceover === true, textPolicy, ffmpeg, ffprobe, timeoutMs, maxConcurrent, active: 0 });
+    if (!Array.isArray(fontRoots) || fontRoots.some((r) => typeof r !== 'string' || !/^\/[A-Za-z0-9/_.-]+\/$/.test(r))) throw new TypeError('COMPOSITOR_FONT_ROOTS_INVALID');
+    Object.assign(this, { id: 'ffmpeg.hybrid.h264.v1', fontFile, fontRoots, isolation, allowVoiceover: allowVoiceover === true, textPolicy, ffmpeg, ffprobe, timeoutMs, maxConcurrent, active: 0 });
   }
   async compose({ source, storyboard, profile }) {
     if (!isMp4(source) || source.length > LIMITS.sourceBytes) fail('COMPOSITION_SOURCE_INVALID');
@@ -109,26 +126,24 @@ class FfmpegHybridCompositor {
     this.active += 1; let dir;
     try {
       dir = await mkdtemp(path.join(tmpdir(), 'bg-hybrid-')); await chmod(dir, 0o700); const outDir = path.join(dir, 'out'); await require('node:fs/promises').mkdir(outDir, { mode: 0o777 });
-      const host = { source: path.join(dir, 'source.mp4'), image: path.join(dir, `card.${plan.imageKind || 'png'}`), audio: path.join(dir, `voice.${plan.voiceKind || 'wav'}`), font: this.fontFile, captions: plan.captions.map((_, i) => path.join(dir, `caption-${i}.txt`)) };
-      await writeFile(host.source, source, { mode: 0o444 }); if (plan.image) await writeFile(host.image, plan.image, { mode: 0o444 }); if (plan.voiceover) await writeFile(host.audio, plan.voiceover, { mode: 0o444 });
-      for (let i = 0; i < plan.captions.length; i++) await writeFile(host.captions[i], plan.captions[i].text, { mode: 0o444, encoding: 'utf8' });
+      const fontReal = await realpath(this.fontFile).catch(() => null); if (!fontReal || !this.fontRoots.some((r) => fontReal.startsWith(r)) || !/\.(?:ttf|otf)$/.test(fontReal)) fail('COMPOSITOR_FONT_INVALID', 503);
+      const host = { source: path.join(dir, 'source.mp4'), image: path.join(dir, `card.${plan.imageKind || 'png'}`), audio: path.join(dir, `voice.${plan.voiceKind || 'wav'}`), font: fontReal, captions: plan.captions.map((_, i) => path.join(dir, `caption-${i}.txt`)) };
+      const W0 = { mode: 0o444, flag: 'wx' }; await writeFile(host.source, source, W0); if (plan.image) await writeFile(host.image, plan.image, W0); if (plan.voiceover) await writeFile(host.audio, plan.voiceover, W0);
+      for (let i = 0; i < plan.captions.length; i++) await writeFile(host.captions[i], plan.captions[i].text, { mode: 0o444, flag: 'wx', encoding: 'utf8' });
       const sandboxed = this.isolation === 'bubblewrap';
-      const inner = sandboxed ? { source: '/in/source.mp4', image: `/in/card.${plan.imageKind || 'png'}`, audio: `/in/voice.${plan.voiceKind || 'wav'}`, font: '/in/font.ttf', captions: plan.captions.map((_, i) => `/in/caption-${i}.txt`), output: '/out/output.mp4' } : { ...host, font: this.fontFile, output: path.join(outDir, 'output.mp4') };
-      const ff = [this.ffmpeg, ...buildFfmpegArgs(plan, inner, { fontFile: sandboxed ? '/in/font.ttf' : this.fontFile })];
+      const inner = sandboxed ? { source: '/in/source.mp4', image: `/in/card.${plan.imageKind || 'png'}`, audio: `/in/voice.${plan.voiceKind || 'wav'}`, font: '/in/font.ttf', captions: plan.captions.map((_, i) => `/in/caption-${i}.txt`), output: '/out/output.mp4' } : { ...host, font: fontReal, output: path.join(outDir, 'output.mp4') };
+      const ff = [this.ffmpeg, ...buildFfmpegArgs(plan, inner, { fontFile: sandboxed ? '/in/font.ttf' : fontReal })];
       let argv = ff;
       if (sandboxed) { const inputs = [[host.source, inner.source], [host.font, inner.font]]; if (plan.image) inputs.push([host.image, inner.image]); if (plan.voiceover) inputs.push([host.audio, inner.audio]); plan.captions.forEach((_, i) => inputs.push([host.captions[i], inner.captions[i]])); argv = buildSandboxArgs({ inputs, outputDir: outDir, command: ff }); }
       const res = await run(argv, { timeoutMs: this.timeoutMs, env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } });
       if (res.code === 127 || /bwrap:|prlimit:/.test(res.stderr)) fail('COMPOSITOR_SANDBOX_UNAVAILABLE', 503);
       if (res.code !== 0) fail('COMPOSITION_FAILED');
-      const output = await readFile(path.join(outDir, 'output.mp4'));
-      if (output.length < 1024 || output.length > LIMITS.outputBytes || !isMp4(output)) fail('COMPOSITION_OUTPUT_INVALID');
-      const outPath = path.join(dir, 'verify.mp4'); await writeFile(outPath, output, { mode: 0o444 }); const info = await probe(this.ffprobe, outPath);
-      const v = info && Array.isArray(info.streams) ? info.streams.filter((s) => s.codec_type === 'video') : [];
-      const a = info && Array.isArray(info.streams) ? info.streams.filter((s) => s.codec_type === 'audio') : [];
-      const [W, H] = SIZES[plan.ratio]; const dur = Number(info && info.format && info.format.duration);
-      if (v.length !== 1 || v[0].codec_name !== 'h264' || v[0].width !== W || v[0].height !== H || !Number.isFinite(dur) || Math.abs(dur - plan.duration) > 0.25 || a.length !== (plan.voiceover ? 1 : 0)) fail('COMPOSITION_OUTPUT_INVALID');
+      const output = await readRegularOutput(path.join(outDir, 'output.mp4'), LIMITS.outputBytes);
+      if (output.length < 1024 || !isMp4(output)) fail('COMPOSITION_OUTPUT_INVALID');
+      const outPath = path.join(dir, 'verify.mp4'); await writeFile(outPath, output, { mode: 0o444, flag: 'wx' }); const info = await probe(this.ffprobe, outPath);
+      if (!verifyOutputProbe(info, plan)) fail('COMPOSITION_OUTPUT_INVALID');
       return output;
     } finally { this.active -= 1; if (dir) await rm(dir, { recursive: true, force: true }); }
   }
 }
-module.exports = { FfmpegHybridCompositor, validateStoryboard, buildFfmpegArgs, buildSandboxArgs, LIMITS, SIZES };
+module.exports = { FfmpegHybridCompositor, readRegularOutput, verifyOutputProbe, FONT_ROOTS, validateStoryboard, buildFfmpegArgs, buildSandboxArgs, LIMITS, SIZES };
