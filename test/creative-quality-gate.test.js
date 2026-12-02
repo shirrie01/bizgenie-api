@@ -1,6 +1,8 @@
 'use strict';
 const assert = require('node:assert/strict'); const { describe, it } = require('node:test');
-const Q = require('../src/quality/creativeAcceptance'); const { evaluate, isPublicationEligible, policyTemplate, validatePolicy, policyDigest, evidenceDigest, subjectFingerprint, authoriseRegeneration, CRITERIA, CORE, CEILING } = Q; const { validateTreatment } = require('../src/quality/creativeTreatment');
+const Q = require('../src/quality/creativeAcceptance'); const { evaluate: rawEvaluate, isPublicationEligible: rawEligible, policyTemplate, validatePolicy, policyDigest, evidenceDigest: rawDigest, subjectFingerprint, authoriseRegeneration, CRITERIA, CORE, CEILING } = Q; const { validateTreatment } = require('../src/quality/creativeTreatment');
+const TEST_KEY = 'unit-test-evidence-key-0123456789abcdef'; // test-only HMAC key
+const evaluate = (i) => rawEvaluate(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, ...i } : i); const isPublicationEligible = (i) => rawEligible(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, ...i } : i); const evidenceDigest = (c, e, fp) => rawDigest(c, e, fp, TEST_KEY);
 const SUBJECT = { content_kind: 'video', asset_version_id: 'asset-v1', asset_sha256: 'a'.repeat(64), campaign_brief_id: 'brief-1', brand_brain_version: '7', provider: 'google-vertex-ai', model: 'veo-3.1-fast-generate-001' };
 const approvedPolicy = () => { const p = policyTemplate(); p.version = 'policy-v1'; p.approved_by_ref = 'founder-approval-1'; for (const c of CRITERIA) p.criteria[c].min_score = 8; return p; };
 const trustedFor = (p) => ({ version: p.version, policy_sha256: policyDigest(p) });

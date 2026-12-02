@@ -26,7 +26,7 @@ const TreatmentRef = z.object({ sha256: z.string().regex(/^[0-9a-f]{64}$/), vers
 // A complete stored/derived plan record. verified_against_output may only be true when a human confirmed it; a treatment_plan must carry the treatment it came from.
 const DnaPlanRecord = DnaBase.extend({
   provenance: z.enum(PROVENANCE), verified_against_output: z.boolean(), treatment_ref: TreatmentRef.optional(),
-}).passthrough().superRefine((d, ctx) => {
+}).strict().superRefine((d, ctx) => {
   taxonomyRefine(d, ctx);
   if (d.verified_against_output === true && d.provenance !== 'human_confirmed') ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['verified_against_output'], message: 'verified_against_output requires human_confirmed provenance' });
   if (d.provenance === 'treatment_plan' && !d.treatment_ref) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['treatment_ref'], message: 'treatment_plan requires treatment_ref' });

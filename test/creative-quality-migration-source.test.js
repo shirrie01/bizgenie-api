@@ -15,3 +15,8 @@ test('creative_quality_records draft migration is source-only, RLS-forced, appen
   assert.doesNotMatch(s.replace(/^--.*$/gm, ''), /\b(insert into|update public|delete from|drop table public|truncate table)\b/i);
   assert.match(s, /before update or delete/);
 });
+test('M-B2 migration size/shape checks, text length checks and trigger search_path are present', () => {
+  const s = fs.readFileSync(`supabase/migrations/${file}`, 'utf8');
+  assert.match(s, /octet_length\(criteria::text\) <= 16384/); assert.match(s, /creative_quality_criteria_verdict/); assert.match(s, /creative_quality_criteria_basis_ref/);
+  assert.match(s, /tenant_id text not null check\(length\(tenant_id\) between 1 and 120\)/); assert.match(s, /set search_path = pg_catalog/); assert.match(s, /advisory boolean not null default true check\(advisory\)/);
+});

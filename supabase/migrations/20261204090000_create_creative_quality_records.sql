@@ -3,6 +3,7 @@
 -- Policy version/digest are written by the server from server-owned configuration; this table is not a source of policy and never feeds back into one.
 -- Rollback note (no down migration): before any customer data exists, `drop table public.creative_quality_records; drop function creative_quality_private.reject_mutation(); drop schema creative_quality_private;`
 -- and optionally drop role bizgenie_creative_quality_runtime. After records exist, do not drop; supersede through a new migration.
+-- Accepted risk (m-B4): the runtime select policy is using(true); tenant isolation is the composite FK plus full-tuple repository predicates. Do not grant this role to a login that serves tenant requests directly.
 -- Requires public.campaign_revisions (campaign_revisions_owner_unique) from 20260903090000.
 begin;
 select pg_advisory_xact_lock(hashtextextended('creative-quality.schema.v1',0));
@@ -25,15 +26,18 @@ end
 $preflight$;
 create schema if not exists creative_quality_private;
 revoke all on schema creative_quality_private from public;
-create function creative_quality_private.reject_mutation() returns trigger language plpgsql as $$ begin raise exception 'creative_quality_records is append-only'; end $$;
+create function creative_quality_private.reject_mutation() returns trigger language plpgsql set search_path = pg_catalog as $$ begin raise exception 'creative_quality_records is append-only'; end $$;
 create table public.creative_quality_records(
  record_id uuid primary key,
- tenant_id text not null,project_id text not null,brand_id text not null,campaign_id uuid not null,content_item_id uuid not null,variant_id uuid not null,revision_id uuid not null,
+ tenant_id text not null check(length(tenant_id) between 1 and 120),project_id text not null check(length(project_id) between 1 and 120),brand_id text not null check(length(brand_id) between 1 and 120),campaign_id uuid not null,content_item_id uuid not null,variant_id uuid not null,revision_id uuid not null,
  subject_fingerprint text not null check(subject_fingerprint ~ '^[0-9a-f]{64}$'),
  policy_version text not null check(length(policy_version) between 1 and 120),
  policy_sha256 text not null check(policy_sha256 ~ '^[0-9a-f]{64}$'),
  advisory boolean not null default true check(advisory), -- blocking is not representable until a founder-approved Amendment B
  criteria jsonb not null check(jsonb_typeof(criteria)='array' and jsonb_array_length(criteria)=10),
+ constraint creative_quality_criteria_size check(octet_length(criteria::text) <= 16384), -- M-B2: bounded immutable record
+ constraint creative_quality_criteria_verdict check(not jsonb_path_exists(criteria,'$[*] ? (@.verdict.type() == "string" && !(@.verdict like_regex "^(pass|fail|not_applicable)$"))')),
+ constraint creative_quality_criteria_basis_ref check(not jsonb_path_exists(criteria,'$[*] ? (@.basis_ref.type() == "string" && !(@.basis_ref like_regex "^[A-Za-z0-9_.:-]{1,120}$"))')),
  record_sha256 text not null check(record_sha256 ~ '^[0-9a-f]{64}$'),
  created_at timestamptz not null,
  unique(revision_id,record_sha256),

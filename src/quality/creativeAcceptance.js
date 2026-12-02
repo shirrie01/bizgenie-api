@@ -7,7 +7,7 @@
 //  * A policy is trusted only if it is approved (version + approved_by_ref) AND its canonical SHA-256 equals the digest the server pins (`trusted`). A policy supplied alongside the evidence cannot authorise itself.
 //  * No numeric threshold is invented: policyTemplate() has min_score null, which is invalid until the founder approves values.
 //  * Eligibility is a PRECONDITION; customer review and approval stay separate and required. evaluate() never throws for bad input: it returns eligible=false.
-const { createHash } = require('node:crypto');
+const { createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const KINDS = Object.freeze(['copy', 'recommendation', 'image', 'video', 'hybrid_ugc', 'audio_voiceover', 'caption_offer_cta', 'platform_variant']);
 const CRITERIA = Object.freeze(['brand_fidelity', 'product_accuracy', 'audience_relevance', 'commercial_creative_quality', 'technical_integrity', 'originality', 'commercial_effectiveness', 'approved_claims', 'compliance_rights', 'platform_suitability']);
 const CORE = Object.freeze(['brand_fidelity', 'product_accuracy', 'approved_claims', 'compliance_rights', 'technical_integrity']); // hard fail, never skippable, never not-applicable
@@ -33,19 +33,25 @@ function validatePolicy(policy) { // strict schema: exact key sets, finite bound
   return p;
 }
 const policyDigest = (policy) => sha(policy);
-const evidenceDigest = (c, e, fp) => sha({ c, v: e.verdict, s: e.score ?? null, e: e.evaluator, b: e.basis_ref, fp });
+// M-B1: the evidence digest is an HMAC-SHA256 under a SERVER-held key supplied by the host (never defaulted, never derived from the request). Only a holder of the key (the trusted evaluator service) can attest evidence;
+// an unkeyed or caller-computed digest can never verify. A key must be at least 32 bytes with at least 8 distinct bytes, so an empty, short or trivially repeated key is refused (fail closed).
+const normalizeEvidenceKey = (k) => { const b = typeof k === 'string' ? Buffer.from(k, 'utf8') : Buffer.isBuffer(k) ? k : null; return b && b.length >= 32 && b.length <= 1024 && new Set(b).size >= 8 ? Buffer.from(b) : null; };
+const validEvidenceKey = (k) => normalizeEvidenceKey(k) !== null;
+function evidenceDigest(c, e, fp, key) { const k = normalizeEvidenceKey(key); if (!k) throw new TypeError('EVIDENCE_KEY_REQUIRED'); return createHmac('sha256', k).update('bg-quality-evidence.v1\n').update(canonical({ c, v: e.verdict, s: e.score ?? null, e: e.evaluator, b: e.basis_ref, fp })).digest('hex'); }
+const digestMatches = (given, expected) => typeof given === 'string' && hex(given) && timingSafeEqual(Buffer.from(given, 'utf8'), Buffer.from(expected, 'utf8'));
 function ineligible(reason, extra = {}) { return { eligible: false, requires_customer_review: true, hard_fails: [], unverified: [], passed: [], reasons: [reason], aggregate_informational_only: null, subject_fingerprint: null, policy_version: null, record_sha256: null, ...extra }; }
 function evaluate(input) {
   try {
-    const { subject, evidence, policy, trusted, requireEvaluatorIdentity } = input && typeof input === 'object' ? input : {};
-    const fp = subjectFingerprint(subject); const problems = validatePolicy(policy); if (problems.length) return ineligible('POLICY_INVALID', { subject_fingerprint: fp, policy_problems: problems });
+    const { subject, evidence, policy, trusted, requireEvaluatorIdentity, evidenceKey } = input && typeof input === 'object' ? input : {};
+    const fp = subjectFingerprint(subject); if (!validEvidenceKey(evidenceKey)) return ineligible('EVIDENCE_KEY_MISSING', { subject_fingerprint: fp }); const problems = validatePolicy(policy); if (problems.length) return ineligible('POLICY_INVALID', { subject_fingerprint: fp, policy_problems: problems });
     if (!exact(trusted, ['version', 'policy_sha256']) || String(trusted.version) !== String(policy.version) || trusted.policy_sha256 !== policyDigest(policy)) return ineligible('POLICY_NOT_TRUSTED', { subject_fingerprint: fp });
     const reasons = [], hardFails = [], unverified = [], passed = [];
     for (const c of CRITERIA) { const pol = policy.criteria[c]; const e = evidence && evidence[c]; const bad = (r) => { (CORE.includes(c) ? hardFails : unverified).push(c); reasons.push(`${r}:${c}`); };
       if (!e || typeof e !== 'object') { unverified.push(c); reasons.push(`EVIDENCE_MISSING:${c}`); continue; }
       if (e.subject_fingerprint !== fp) { bad('STALE_OR_MISBOUND_EVIDENCE'); continue; }
       const kind = evaluatorKind(e.evaluator); if (!EVALUATORS.includes(kind) || !pol.allowed_evaluators.includes(kind) || !id(e.basis_ref) || (typeof e.evaluator !== 'string' && !validEvaluatorIdentity(e.evaluator)) || (requireEvaluatorIdentity === true && typeof e.evaluator === 'string')) { bad('EVALUATOR_NOT_ALLOWED'); continue; }
-      if (e.evidence_digest !== evidenceDigest(c, e, fp)) { bad('EVIDENCE_INTEGRITY'); continue; }
+      if (typeof e.verdict !== 'string' || e.verdict.length > 32) { unverified.push(c); reasons.push(`VERDICT_INVALID:${c}`); continue; }
+      if (!digestMatches(e.evidence_digest, evidenceDigest(c, e, fp, evidenceKey))) { bad('EVIDENCE_INTEGRITY'); continue; }
       if (e.verdict === 'fail') { (CORE.includes(c) ? hardFails : unverified).push(c); reasons.push(`CRITERION_FAILED:${c}`); continue; }
       if (e.verdict === 'not_applicable') { if (CORE.includes(c) || kind !== 'human') { bad('NOT_APPLICABLE_REFUSED'); continue; } passed.push(c); continue; }
       if (e.verdict !== 'pass') { unverified.push(c); reasons.push(`VERDICT_INVALID:${c}`); continue; }
@@ -63,4 +69,4 @@ function authoriseRegeneration({ customer_consent_ref, credits_available, credit
   if (!id(idempotency_key) || !Array.isArray(used_idempotency_keys) || used_idempotency_keys.includes(idempotency_key)) r.push('IDEMPOTENCY_KEY_REQUIRED_AND_NEW'); if (!(pos(max_attempts) && max_attempts <= REGENERATION_ATTEMPT_CEILING && non(attempts_so_far) && attempts_so_far < max_attempts)) r.push('ATTEMPT_LIMIT_REACHED');
   return { allowed: r.length === 0, reasons: r };
 }
-module.exports = { canonical, sha, evaluatorKind, validEvaluatorIdentity, KINDS, CRITERIA, CORE, EVALUATORS, CEILING, MAX_SCORE, REGENERATION_ATTEMPT_CEILING, subjectFingerprint, policyTemplate, validatePolicy, policyDigest, evidenceDigest, evaluate, isPublicationEligible, authoriseRegeneration };
+module.exports = { canonical, sha, evaluatorKind, validEvaluatorIdentity, KINDS, CRITERIA, CORE, EVALUATORS, CEILING, MAX_SCORE, REGENERATION_ATTEMPT_CEILING, subjectFingerprint, policyTemplate, validatePolicy, policyDigest, evidenceDigest, validEvidenceKey, evaluate, isPublicationEligible, authoriseRegeneration };

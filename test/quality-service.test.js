@@ -3,7 +3,9 @@ const Q = require('../src/quality/creativeAcceptance');
 const { createQualityService } = require('../src/quality/service');
 const { loadQualityConfig, resolveTrustedPolicy, QualityConfigError } = require('../src/quality/policyConfig');
 const { InMemoryQualityRepository } = require('../src/quality/repository');
-const { CRITERIA, policyTemplate, policyDigest, subjectFingerprint, evidenceDigest, evaluate, isPublicationEligible } = Q;
+const { CRITERIA, policyTemplate, policyDigest, subjectFingerprint, evidenceDigest: rawDigest, evaluate: rawEvaluate, isPublicationEligible: rawEligible } = Q;
+const TEST_KEY = 'unit-test-evidence-key-0123456789abcdef'; // test-only HMAC key
+const evaluate = (i) => rawEvaluate(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, ...i } : i); const isPublicationEligible = (i) => rawEligible(i && typeof i === 'object' && !Array.isArray(i) ? { evidenceKey: TEST_KEY, ...i } : i); const evidenceDigest = (c, e, fp) => rawDigest(c, e, fp, TEST_KEY);
 const SUBJECT = { content_kind: 'video', asset_version_id: 'asset-v1', asset_sha256: 'a'.repeat(64), campaign_brief_id: 'brief-1', brand_brain_version: '7', provider: 'fixture-provider', model: 'fixture-model' };
 const SCOPE = { tenant_id: 'tenant_a', project_id: 'project_a', brand_id: 'brand_a', campaign_id: '11111111-1111-4111-8111-111111111111', content_item_id: '22222222-2222-4222-8222-222222222222', variant_id: '33333333-3333-4333-8333-333333333333' };
 const REVISION = '44444444-4444-4444-8444-444444444444';
@@ -11,7 +13,7 @@ const policy = () => { const p = policyTemplate(); p.version = 'policy-v1'; p.ap
 const identity = (kind) => (kind === 'human' ? { kind, id: 'reviewer-1', role: 'brand_reviewer' } : kind === 'model' ? { kind, id: 'judge-1', model_id: 'fixture-judge-1' } : { kind, id: 'checker-1', checker_version: '1.0.0' });
 const evidence = (pol, over = {}) => Object.fromEntries(CRITERIA.map((c) => { const e = { verdict: 'pass', score: 9, evaluator: identity(pol.criteria[c].allowed_evaluators[0]), basis_ref: `ev-${c}`, subject_fingerprint: subjectFingerprint(SUBJECT), ...(over[c] || {}) }; e.evidence_digest = evidenceDigest(c, e, e.subject_fingerprint); return [c, e]; }));
 const envFor = (p, over = {}) => ({ CREATIVE_QUALITY_GATE_ENABLED: 'true', CREATIVE_QUALITY_POLICY_VERSION: p.version, CREATIVE_QUALITY_POLICY_SHA256: policyDigest(p), ...over });
-const make = (over = {}) => { const p = over.policy || policy(); const repository = new InMemoryQualityRepository(); return { p, repository, svc: createQualityService({ env: envFor(p, over.env), policy: p, repository, clock: () => new Date('2026-12-04T10:00:00Z'), newId: () => '55555555-5555-4555-8555-555555555555' }) }; };
+const make = (over = {}) => { const p = over.policy || policy(); const repository = new InMemoryQualityRepository(); return { p, repository, svc: createQualityService({ env: envFor(p, over.env), evidenceKey: TEST_KEY, policy: p, repository, clock: () => new Date('2026-12-04T10:00:00Z'), newId: () => '55555555-5555-4555-8555-555555555555' }) }; };
 
 describe('quality service flags and server-owned policy (C3)', () => {
   it('returns null when the gate is off (default), for any non-exact value, and never reads a policy then', () => {
@@ -20,7 +22,7 @@ describe('quality service flags and server-owned policy (C3)', () => {
     assert.equal(createQualityService({ env: {}, repository: null }), null); assert.equal(createQualityService(), null);
   });
   it('fails closed at construction when enabled with a missing, malformed, mismatched or edited policy pin', () => {
-    const p = policy(); const repository = new InMemoryQualityRepository(); const code = (env, pol = p) => { try { createQualityService({ env, policy: pol, repository }); } catch (e) { assert.ok(e instanceof QualityConfigError); return e.code; } return 'NO_THROW'; };
+    const p = policy(); const repository = new InMemoryQualityRepository(); const code = (env, pol = p) => { try { createQualityService({ env, evidenceKey: TEST_KEY, policy: pol, repository }); } catch (e) { assert.ok(e instanceof QualityConfigError); return e.code; } return 'NO_THROW'; };
     assert.equal(code({ CREATIVE_QUALITY_GATE_ENABLED: 'true' }), 'QUALITY_POLICY_PIN_MISSING');
     assert.equal(code(envFor(p, { CREATIVE_QUALITY_POLICY_SHA256: undefined })), 'QUALITY_POLICY_PIN_MISSING');
     assert.equal(code(envFor(p, { CREATIVE_QUALITY_POLICY_SHA256: 'NOT-A-DIGEST' })), 'QUALITY_POLICY_PIN_MISSING');

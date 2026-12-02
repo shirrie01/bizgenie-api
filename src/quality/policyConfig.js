@@ -1,7 +1,7 @@
 'use strict';
 // C3 server-owned policy configuration. Version and digest come from the server environment, NEVER from a customer-editable row or a request body.
 // The policy content itself is supplied by the server (deploy-time code/config) and is accepted only if it validates AND its canonical digest equals the pinned digest.
-const { validatePolicy, policyDigest } = require('./creativeAcceptance');
+const { validatePolicy, policyDigest, validEvidenceKey } = require('./creativeAcceptance');
 const REF = /^[A-Za-z0-9_.:-]{1,120}$/; const HEX = /^[0-9a-f]{64}$/;
 class QualityConfigError extends Error { constructor(code) { super(code); this.name = 'QualityConfigError'; this.code = code; } }
 // Only the exact string 'true' enables; anything else (unset, 'TRUE', '1', 'yes') is off.
@@ -13,7 +13,8 @@ function loadQualityConfig(env = process.env) {
   const version = env && typeof env.CREATIVE_QUALITY_POLICY_VERSION === 'string' ? env.CREATIVE_QUALITY_POLICY_VERSION : null;
   const sha256 = env && typeof env.CREATIVE_QUALITY_POLICY_SHA256 === 'string' ? env.CREATIVE_QUALITY_POLICY_SHA256 : null;
   const trusted = version && REF.test(version) && sha256 && HEX.test(sha256) ? { version, policy_sha256: sha256 } : null;
-  return { enabled, blocking_authorisation_ref: blockingReference(env), trusted };
+  const evidence_key = env && typeof env.CREATIVE_QUALITY_EVIDENCE_KEY === 'string' ? env.CREATIVE_QUALITY_EVIDENCE_KEY : null; // server secret; read from the host environment, never from a request or a table
+  return { enabled, blocking_authorisation_ref: blockingReference(env), trusted, evidence_key };
 }
 // Throws QualityConfigError unless the server-held policy is valid and matches the pinned version and digest. Returns the trusted pin.
 function resolveTrustedPolicy(config, policy) {
@@ -23,4 +24,10 @@ function resolveTrustedPolicy(config, policy) {
   if (policyDigest(policy) !== config.trusted.policy_sha256) throw new QualityConfigError('QUALITY_POLICY_DIGEST_MISMATCH');
   return { version: config.trusted.version, policy_sha256: config.trusted.policy_sha256 };
 }
-module.exports = { QualityConfigError, loadQualityConfig, resolveTrustedPolicy };
+// M-B1: the evidence HMAC key is supplied by the host (explicit argument wins over CREATIVE_QUALITY_EVIDENCE_KEY). There is NO default: absent or weak key while enabled throws.
+function resolveEvidenceKey(config, explicit) {
+  const key = explicit !== undefined && explicit !== null ? explicit : config && config.evidence_key;
+  if (!validEvidenceKey(key)) throw new QualityConfigError('QUALITY_EVIDENCE_KEY_MISSING');
+  return typeof key === 'string' ? Buffer.from(key, 'utf8') : Buffer.from(key);
+}
+module.exports = { resolveEvidenceKey, QualityConfigError, loadQualityConfig, resolveTrustedPolicy };

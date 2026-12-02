@@ -39,5 +39,18 @@ suite('creative_quality_records — real disposable PostgreSQL', () => {
     const rows = (await owner.query("select relrowsecurity,relforcerowsecurity from pg_class where relname='creative_quality_records'")).rows[0]; assert.deepEqual(rows, { relrowsecurity: true, relforcerowsecurity: true });
     for (const r of ['anon', 'authenticated', 'service_role']) for (const p of ['select', 'insert', 'update', 'delete']) assert.equal((await owner.query('select has_table_privilege($1,$2,$3) ok', [r, 'public.creative_quality_records', p])).rows[0].ok, false, `${r} ${p}`);
   });
+  it('M-B2: the database refuses oversize criteria, free-text verdicts and malformed basis_ref even from the runtime role', async () => {
+    const mk = (f) => Array.from({ length: 10 }, (_, i) => ({ criterion: `c${i}`, status: 'passed', reasons: [], evaluator: null, verdict: 'pass', score: 9, basis_ref: `ev-${i}`, ...f(i) }));
+    await assert.rejects(() => repo.insert(record({ record_sha256: 'a1'.repeat(32), criteria: mk((i) => (i === 3 ? { verdict: 'x'.repeat(2000) } : {})) })), /creative_quality_criteria_verdict|check/);
+    await assert.rejects(() => repo.insert(record({ record_sha256: 'a2'.repeat(32), criteria: mk((i) => (i === 3 ? { basis_ref: 'has space' } : {})) })), /creative_quality_criteria_basis_ref|check/);
+    await assert.rejects(() => repo.insert(record({ record_sha256: 'a3'.repeat(32), criteria: mk((i) => ({ reasons: ['r'.repeat(2000)] })) })), /creative_quality_criteria_size|check/);
+    await assert.rejects(() => repo.insert(record({ record_sha256: 'a4'.repeat(32), tenant_id: 't'.repeat(121) })), /check|foreign key/);
+    await repo.insert(record({ record_sha256: 'a5'.repeat(32), criteria: mk((i) => (i === 0 ? { verdict: null, basis_ref: null, score: null } : {})) }));
+  });
+  it('M-B2: the repository caps rows per revision but still replays an existing record at the cap', async () => {
+    const small = new PostgresQualityRepository({ pool: runtime, maxPerRevision: (await repo.listByRevision(SCOPE(), REV)).length });
+    await assert.rejects(() => small.insert(record({ record_sha256: 'b9'.repeat(32) })), /QUALITY_RECORD_LIMIT/);
+    const first = (await repo.listByRevision(SCOPE(), REV))[0]; assert.equal((await small.insert(record({ record_sha256: first.record_sha256 }))).record_id, first.record_id);
+  });
   it('matches the in-memory repository contract', async () => { const m = new InMemoryQualityRepository(); const r = record({ record_sha256: '9'.repeat(64) }); const a = await m.insert(r); assert.equal((await m.insert({ ...r, record_id: randomUUID() })).record_id, a.record_id); });
 });
