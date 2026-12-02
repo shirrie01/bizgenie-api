@@ -7,6 +7,7 @@ const { InMemoryQualityRepository } = require('../../../src/quality/repository')
 const { CRITERIA, policyTemplate, policyDigest, subjectFingerprint, evidenceDigest } = Q;
 
 const syntheticPolicy = () => { const p = policyTemplate(); p.version = 'synthetic-harness-policy.v1'; p.approved_by_ref = 'synthetic-harness-not-a-founder-approval'; for (const c of CRITERIA) p.criteria[c].min_score = 8; return p; };
+const HARNESS_KEY = 'synthetic-harness-evidence-key-0123456789abcdef'; // test-only HMAC key; never a real secret
 const identity = (kind) => (kind === 'human' ? { kind, id: 'synthetic-reviewer', role: 'brand_reviewer' } : kind === 'model' ? { kind, id: 'synthetic-judge', model_id: 'synthetic-judge-fixture' } : { kind, id: 'synthetic-checker', checker_version: '1.0.0' });
 
 // Builds per-criterion evidence bound to a subject; `over` lets a test force a criterion to fail.
@@ -14,14 +15,14 @@ function buildEvidence(policy, subject, over = {}) {
   const fp = subjectFingerprint(subject);
   return Object.fromEntries(CRITERIA.map((c) => {
     const e = { verdict: 'pass', score: 9, evaluator: identity(policy.criteria[c].allowed_evaluators[0]), basis_ref: `synthetic-${c}`, subject_fingerprint: fp, ...(over[c] || {}) };
-    e.evidence_digest = evidenceDigest(c, e, e.subject_fingerprint); return [c, e];
+    e.evidence_digest = evidenceDigest(c, e, e.subject_fingerprint, HARNESS_KEY); return [c, e];
   }));
 }
 
 function createQualityWorld({ now, newId, blockingAuthorisation }) {
   const policy = syntheticPolicy(); const repository = new InMemoryQualityRepository();
   const env = { CREATIVE_QUALITY_GATE_ENABLED: 'true', CREATIVE_QUALITY_POLICY_VERSION: policy.version, CREATIVE_QUALITY_POLICY_SHA256: policyDigest(policy), ...(blockingAuthorisation ? { CREATIVE_QUALITY_BLOCKING_AUTHORISED: blockingAuthorisation } : {}) };
-  const service = createQualityService({ env, policy, repository, clock: now, newId });
+  const service = createQualityService({ env, policy, repository, clock: now, newId, evidenceKey: HARNESS_KEY });
   return { service, repository, policy, buildEvidence: (subject, over) => buildEvidence(policy, subject, over), policyDigest: policyDigest(policy) };
 }
 module.exports = { createQualityWorld, buildEvidence, syntheticPolicy };
