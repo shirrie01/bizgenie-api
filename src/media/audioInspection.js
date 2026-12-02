@@ -46,7 +46,7 @@ class AudioInspector {
       if (pr.unavailable) fail('AUDIO_SANDBOX_UNAVAILABLE', 503); if (!pr.ok) fail('AUDIO_INPUT_INVALID');
       const streams = Array.isArray(pr.info.streams) ? pr.info.streams : []; const a = streams[0]; const dur = Number(pr.info.format && pr.info.format.duration);
       if (streams.length !== 1 || !a || a.codec_type !== 'audio' || !Number.isFinite(dur) || dur <= 0 || dur > LIMITS.maxSeconds) fail('AUDIO_INPUT_INVALID');
-      const command = (p) => [this.ffmpeg, '-nostdin', '-v', 'info', '-nostats', '-threads', '1', '-protocol_whitelist', 'file', '-format_whitelist', 'wav,mp3', '-i', p, '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'];
+      const command = (p) => [this.ffmpeg, '-nostdin', '-hide_banner', '-v', 'info', '-nostats', '-threads', '1', '-protocol_whitelist', 'file', '-format_whitelist', 'wav,mp3', '-i', p, '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'];
       const an = await port.inspectFileHardened({ ...common, innerName: `audio.${kind}`, command, timeoutMs: LIMITS.analysisTimeoutMs, cpuSeconds: LIMITS.cpuSeconds });
       if (an.unavailable) fail('AUDIO_SANDBOX_UNAVAILABLE', 503); if (!an.ok) fail('AUDIO_INPUT_INVALID');
       const loud = parseLoudness(an.tail); if (!loud) fail('AUDIO_LOUDNESS_UNMEASURABLE');

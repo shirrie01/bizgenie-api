@@ -38,7 +38,7 @@ const onlyKeys = (o, keys, code) => { if (!o || typeof o !== 'object' || Array.i
 
 function validateStillStoryboard(storyboard, profile, background) {
   const ratio = profile && profile.aspect_ratio; const format = profile && profile.format !== undefined ? profile.format : 'png';
-  if (!profile || typeof profile !== 'object' || !Object.hasOwn(PRESETS, ratio) || !Object.hasOwn(FORMATS, format) || Object.keys(profile).some((k) => !['aspect_ratio', 'format'].includes(k))) fail('STILL_PROFILE_UNSUPPORTED');
+  if (!profile || typeof profile !== 'object' || typeof ratio !== 'string' || typeof format !== 'string' || !Object.hasOwn(PRESETS, ratio) || !Object.hasOwn(FORMATS, format) || Object.keys(profile).some((k) => !['aspect_ratio', 'format'].includes(k))) fail('STILL_PROFILE_UNSUPPORTED');
   onlyKeys(storyboard, KEYS, 'STILL_STORYBOARD_INVALID');
   const bg = imageFacts(background); if (!bg || !sane(bg) || background.length > LIMITS.backgroundBytes) fail('STILL_BACKGROUND_INVALID');
   const [W, H] = PRESETS[ratio];
@@ -48,14 +48,14 @@ function validateStillStoryboard(storyboard, profile, background) {
     if (storyboard.product !== undefined) onlyKeys(storyboard.product, PRODUCT_KEYS, 'STILL_STORYBOARD_INVALID');
     const p = storyboard.product || {}; const width = within(p.width_fraction, 0.6, 0.2, 0.9, 'STILL_STORYBOARD_INVALID'); const cx = within(p.center_x, 0.5, 0.1, 0.9, 'STILL_STORYBOARD_INVALID'); const cy = within(p.center_y, 0.5, 0.15, 0.85, 'STILL_STORYBOARD_INVALID');
     if (W * width * f.height / f.width > H * 0.9) fail('STILL_PRODUCT_TOO_TALL');
-    product = { image: storyboard.product_image, width, cx, cy };
+    product = { image: Buffer.from(storyboard.product_image), width, cx, cy };
   } else if (storyboard.product !== undefined) fail('STILL_STORYBOARD_INVALID');
   if (storyboard.logo_image !== undefined) {
     const f = imageFacts(storyboard.logo_image); if (!f || f.kind !== 'png' || !f.alpha || !sane(f) || storyboard.logo_image.length > LIMITS.overlayBytes) fail('STILL_LOGO_IMAGE_INVALID');
     if (storyboard.logo !== undefined) onlyKeys(storyboard.logo, LOGO_KEYS, 'STILL_STORYBOARD_INVALID');
     const l = storyboard.logo || {}; const position = l.position === undefined ? 'top_left' : l.position; if (!Object.hasOwn(CORNERS, position)) fail('STILL_STORYBOARD_INVALID');
     const width = within(l.width_fraction, 0.18, 0.08, 0.3, 'STILL_STORYBOARD_INVALID'); if (W * width * f.height / f.width > H * 0.2) fail('STILL_LOGO_TOO_TALL');
-    logo = { image: storyboard.logo_image, position, width };
+    logo = { image: Buffer.from(storyboard.logo_image), position, width };
   } else if (storyboard.logo !== undefined) fail('STILL_STORYBOARD_INVALID');
   const texts = storyboard.texts === undefined ? [] : storyboard.texts; if (!Array.isArray(texts) || texts.length > LIMITS.texts) fail('STILL_STORYBOARD_INVALID');
   const base = Math.min(W, H);
@@ -68,7 +68,7 @@ function validateStillStoryboard(storyboard, profile, background) {
   });
   const accent = storyboard.accent_color === undefined ? null : hex(storyboard.accent_color, 'STILL_STORYBOARD_INVALID');
   const textColor = storyboard.text_color === undefined ? 'FFFFFF' : hex(storyboard.text_color, 'STILL_STORYBOARD_INVALID');
-  return { ratio, format, W, H, bgKind: bg.kind, background, product, logo, texts: planTexts, accent, textColor };
+  return { ratio, format, W, H, bgKind: bg.kind, background: Buffer.from(background), product, logo, texts: planTexts, accent, textColor };
 }
 
 // Pure and exported for tests: the exact ffmpeg argv (paths are in-sandbox paths).
@@ -124,10 +124,10 @@ class StillCompositor {
       const sandboxed = this.isolation === 'bubblewrap'; const ext = plan.format === 'png' ? 'png' : 'jpg';
       const inner = sandboxed ? { background: '/in/background.bin', product: '/in/product.png', logo: '/in/logo.png', texts: plan.texts.map((_, i) => `/in/text-${i}.txt`), output: `/out/output.${ext}` } : { ...host, output: path.join(outDir, `output.${ext}`) };
       const fontArg = sandboxed ? '/in/font.ttf' : fontReal; const cmd = [this.ffmpeg, ...buildStillArgs(plan, inner, { fontFile: fontArg })]; let argv = cmd;
-      if (sandboxed) { const inputs = [[host.background, inner.background], [host.font, '/in/font.ttf']]; if (plan.product) inputs.push([host.product, inner.product]); if (plan.logo) inputs.push([host.logo, inner.logo]); plan.texts.forEach((_, i) => inputs.push([host.texts[i], inner.texts[i]])); argv = port.buildSandboxArgs({ inputs, outputDir: outDir, command: cmd }); }
-      const res = await port.runHardened(argv, { timeoutMs: this.timeoutMs, prlimit: this.prlimit, spawn: this.spawn, limits: { cpuSeconds: LIMITS.cpuSeconds, addressSpace: LIMITS.addressSpace, fileSize: LIMITS.outputBytes + MiB } });
-      if (port.sandboxDenied(res, this.isolation)) fail('STILL_SANDBOX_UNAVAILABLE', 503);
-      if (res.code !== 0) fail('STILL_COMPOSITION_FAILED');
+      if (sandboxed) { const inputs = [[host.background, inner.background], [host.font, '/in/font.ttf']]; if (plan.product) inputs.push([host.product, inner.product]); if (plan.logo) inputs.push([host.logo, inner.logo]); plan.texts.forEach((_, i) => inputs.push([host.texts[i], inner.texts[i]])); argv = port.buildSandboxArgs({ inputs, outputDir: outDir, command: cmd, bwrap: this.bwrap }); }
+      const res = await port.runHardened(argv, { isolation: this.isolation, bwrap: this.bwrap, timeoutMs: this.timeoutMs, prlimit: this.prlimit, spawn: this.spawn, limits: { cpuSeconds: LIMITS.cpuSeconds, addressSpace: LIMITS.addressSpace, fileSize: LIMITS.outputBytes + MiB }, watch: { dir: outDir, maxBytes: LIMITS.outputBytes + MiB, maxEntries: 8 } });
+      if (port.sandboxDenied(res)) fail('STILL_SANDBOX_UNAVAILABLE', 503);
+      if (res.status !== 'ok') fail('STILL_COMPOSITION_FAILED');
       const output = await port.readRegularOutput(path.join(outDir, `output.${ext}`), LIMITS.outputBytes).catch(() => fail('STILL_OUTPUT_INVALID'));
       if (!looksLike(output, plan.format)) fail('STILL_OUTPUT_INVALID');
       const copy = await port.writeImmutableCopy(dir, output, LIMITS.outputBytes).catch(() => fail('STILL_OUTPUT_INVALID'));

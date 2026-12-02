@@ -36,3 +36,20 @@ Three real-sandbox tests (one per file) skip when `/usr/bin/bwrap` is not usable
 - Swap `stillSandboxPort.js` for the Lane A `hardenedSandbox.js` mapping once available; `StillCompositor`, `AudioInspector` and `AudioMixer` use only the port. The generalised helpers (`buildReadOnlySandboxArgs`, `runHardened`, `inspectFileHardened`, `probeFileHardened`) should move into the C1 helper or stay in the port.
 - C7 factories (`createXService`) are not provided: construct `new StillCompositor({ fontFile })`, `new CarouselAssembler({ compositor, brandBrain })`, `new AudioMixer({ licenceOptions })` behind default-off flags; fixture provider never in production wiring.
 - Carousel manifest is ready to store with one campaign revision; licence records map to the C5 `licence_ref` fields.
+
+## D-2 security corrective (review R2 lane D findings; source-only, not independently reviewed)
+| Finding | Fix | Evidence |
+|---|---|---|
+| M-D1 licence not bound to bytes, caller-supplied | Record gains `asset_sha256`; `resolveAssetLicence` hashes the actual bytes (private copy), requires claim hash == computed hash, then requires an INJECTED server-side `licenceResolver({kind, asset_sha256, proof_ref})` to return the authoritative record (null, throw or no resolver = refused, 503 when absent), which is re-validated against the same bytes and must match the claim on type, licensor, proof_ref and hash. `validateMix` is async and mixes only the hashed private copies. `createRegistryResolver` is an operator-side helper (tests, fixtures). | `test/audio-pipeline.test.js` (licence binding, mix validation, real mix mismatch) |
+| m-D2 carousel TOCTOU | Slides and profile are snapshot (plain data only, accessors/exotic prototypes/depth refused, Buffers copied) and deep-frozen before the first await; policy check and composition use only the snapshot. The still compositor also copies every Buffer into its plan. | `test/carousel-assembler.test.js`, `test/still-compositor.test.js` |
+| m-D3 date rollover | Strict calendar round-trip (also hour/minute/second ranges, no 24:00:00). | `test/audio-pipeline.test.js` |
+| m-D4 type confusion | `aspect_ratio` and `format` must be strings. | `test/still-compositor.test.js` |
+| m-D5 duplicated sandbox port | Production (bubblewrap) runs now use `hardenedSandbox.run()` (argv[0] guard, output-directory `watch`, anchored setup-failure classification) and `buildArgs()` (read-only builder is byte-identical to the former hand-rolled argv, pinned by a literal-argv test; golden-args tests untouched). The `local` isolation runner remains in the port ONLY for disposable tests (`allowUnsandboxedForTests`); it does not classify stderr. `bwrap` path is now passed consistently to argv build and run. | `test/*` stub-bwrap tests (setup failure, hostile later/multi-line stderr, watcher flood kill) |
+| m-D6 fixture job ids | Job id hash includes `user_id` and `project_id`; `poll` requires the submitting tenant (`user_id`, `project_id`) and answers a cross-tenant or tenant-less poll exactly like an unknown job. | `test/audio-pipeline.test.js` |
+
+Deficiencies and notes:
+- `hardenedSandbox.run()` keeps only the first 4 KiB of stderr, so the ebur128 summary is read from the head: the analysis command now passes `-hide_banner`. Input with very large embedded metadata could push the summary out of the window; that fails closed as `AUDIO_LOUDNESS_UNMEASURABLE`.
+- `run()` has no injectable `spawn`, so bubblewrap-path tests use shell stub tools; real bwrap behaviour is only exercised on hosted CI (REQUIRE_REAL_SANDBOX).
+- The licence resolver, the licence-type roster and what a real store looks like remain the captain's wiring (UNRESOLVED founder decision); date-only `term.end` still means the start of that day (unchanged semantics).
+- `src/reference-studio/sandboxPort.js` and fingerprintT1 are lane C and untouched here (same unanchored regex noted in m-D5/m-C3).
+- Not independently reviewed.
