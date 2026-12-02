@@ -56,6 +56,54 @@ test('bubblewrap mode (runs only where the sandbox is usable): the production pa
   const m = media(); const out = await new FfmpegHybridCompositor({ fontFile: FONT }).compose({ source: m.source, storyboard: board({ product_image: m.image }), profile: profile('9:16') }); const info = probe(out); const v = info.streams.filter((s) => s.codec_type === 'video'); assert.equal(v[0].codec_name, 'h264'); assert.deepEqual([v[0].width, v[0].height], SIZES['9:16']);
 });
 
+// ---- BG-CREATIVE-HERO-PACKSHOT-01: centred animated hero packshot (deterministic, offline, pixel-verified) ----
+function heroMedia() {
+  const gray = path.join(tmp, 'gray.mp4'), hero = path.join(tmp, 'hero.png'), noalpha = path.join(tmp, 'hero-rgb.png'), jpg = path.join(tmp, 'hero.jpg');
+  if (!fs.existsSync(gray)) { ff('-f', 'lavfi', '-i', 'color=c=0x808080:size=640x360:rate=30:duration=8', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', gray); ff('-f', 'lavfi', '-i', 'color=c=0x0000ff:size=300x700,format=rgba,pad=400:800:50:50:color=0x00000000', '-frames:v', '1', hero); ff('-f', 'lavfi', '-i', 'color=c=0x0000ff:size=300x700', '-pix_fmt', 'rgb24', '-frames:v', '1', noalpha); ff('-f', 'lavfi', '-i', 'color=c=0x0000ff:size=300x700', '-frames:v', '1', jpg); }
+  return { source: fs.readFileSync(gray), hero: fs.readFileSync(hero), noalpha: fs.readFileSync(noalpha), jpg: fs.readFileSync(jpg) };
+}
+// Pixel evidence: render one frame to raw RGB and measure the saturated-blue region (the hero) — bounding box and centroid.
+function blueRegion(mp4, t, W = 720, H = 1280) {
+  const f = path.join(tmp, 'f-' + Math.random().toString(36).slice(2) + '.mp4'); fs.writeFileSync(f, mp4);
+  const raw = execFileSync('/usr/bin/ffmpeg', ['-v', 'error', '-ss', String(t), '-i', f, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 16 * 1024 * 1024 });
+  let n = 0, sx = 0, sy = 0, minX = W, maxX = 0, minY = H, maxY = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 3; if (raw[i + 2] > 180 && raw[i] < 80 && raw[i + 1] < 80) { n++; sx += x; sy += y; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; } }
+  return { n, cx: n ? sx / n : null, cy: n ? sy / n : null, width: n ? maxX - minX + 1 : 0, height: n ? maxY - minY + 1 : 0 };
+}
+const heroBoard = (m, hero = {}, extra = {}) => ({ shots: [{ start: 0, end: 4 }], hero_packshot: { image: m.hero, start: 1, end: 3, motion: 'hold', fade_seconds: 0, ...hero }, ...extra });
+test('hero packshot storyboard is strictly validated: PNG with alpha only, bounded numbers, known motion, window inside the video, no unknown keys', () => {
+  const m = heroMedia(); const p = profile('9:16', 4); const ok = validateStoryboard(heroBoard(m), p, { allowVoiceover: false }); assert.equal(ok.hero.width, 0.5); assert.equal(ok.hero.motion, 'hold');
+  const bad = { noAlpha: heroBoard(m, { image: m.noalpha }), jpeg: heroBoard(m, { image: m.jpg }), text: heroBoard(m, { image: Buffer.from('x'.repeat(80)) }), unknownKey: heroBoard(m, { path: '/etc/passwd' }), tooWide: heroBoard(m, { width_fraction: 0.9 }), tooNarrow: heroBoard(m, { width_fraction: 0.1 }), offCentre: heroBoard(m, { center_x: 0.05 }), tooLow: heroBoard(m, { center_y: 0.95 }),
+    motion: heroBoard(m, { motion: 'spin' }), nan: heroBoard(m, { start: NaN }), shortWindow: heroBoard(m, { start: 1, end: 1.2 }), pastEnd: heroBoard(m, { start: 3, end: 5 }), negative: heroBoard(m, { start: -1, end: 2 }), fadeTooLong: heroBoard(m, { fade_seconds: 1.2 }), fadeNegative: heroBoard(m, { fade_seconds: -0.1 }), notObject: { shots: [{ start: 0, end: 4 }], hero_packshot: 'x' } };
+  for (const [name, sb] of Object.entries(bad)) assert.throws(() => validateStoryboard(sb, p, { allowVoiceover: false }), (e) => /^COMPOSITION_HERO_/.test(e.code), name);
+});
+test('hero packshot filter graph: fixed numeric expressions only, hero composited BEFORE captions so the CTA stays on top, alpha fades, no user text in the filter', () => {
+  const m = heroMedia(); const plan = validateStoryboard(heroBoard(m, { motion: 'push_in', fade_seconds: 0.4 }, { captions: [{ text: 'Find Fonzo near you', start: 2, end: 3.8 }] }), profile('9:16', 4), { allowVoiceover: false });
+  const args = buildFfmpegArgs(plan, { source: '/in/source.mp4', hero: '/in/hero.png', captions: ['/in/caption-0.txt'], output: '/out/o.mp4' }, { fontFile: '/in/font.ttf' }).join(' ');
+  assert.match(args, /-loop 1 -t 4\.000 -i \/in\/hero\.png/); assert.match(args, /fade=t=in:st=1\.000:d=0\.400:alpha=1/); assert.match(args, /fade=t=out:st=2\.600:d=0\.400:alpha=1/); assert.match(args, /overlay=x='720\*0\.500-w\/2'/); assert.ok(args.indexOf('[hero]overlay') < args.indexOf('drawtext'), 'hero before captions'); assert.ok(!/Fonzo/.test(args));
+});
+test('hero packshot is composited centred, only inside its window, on a plain plate (pixel evidence at several times)', { skip: !have }, async () => {
+  const m = heroMedia(); const out = await local().compose({ source: m.source, storyboard: heroBoard(m), profile: profile('9:16', 4) });
+  const before = blueRegion(out, 0.5), mid = blueRegion(out, 2), after = blueRegion(out, 3.6); assert.equal(before.n, 0, 'nothing before the window'); assert.equal(after.n, 0, 'nothing after the window'); assert.ok(mid.n > 20000, 'hero visible inside the window');
+  assert.ok(Math.abs(mid.cx - 360) < 12 && Math.abs(mid.cy - 640) < 12, `centred (cx ${mid.cx}, cy ${mid.cy})`); assert.ok(Math.abs(mid.width - 360 * 0.75) < 12, `width ~ 0.5 of frame × content ratio (got ${mid.width})`);
+  const v = probe(out).streams.filter((s) => s.codec_type === 'video')[0]; assert.equal(v.width, 720); assert.equal(v.height, 1280); assert.equal(probe(out).streams.filter((s) => s.codec_type === 'audio').length, 0);
+});
+test('hero motions are deterministic and bounded: push_in grows, rise settles upward to the centre, hold keeps its size; position and size inputs are honoured', { skip: !have }, async () => {
+  const m = heroMedia(); const push = await local().compose({ source: m.source, storyboard: heroBoard(m, { motion: 'push_in', start: 0.5, end: 3.5 }), profile: profile('9:16', 4) });
+  const a = blueRegion(push, 0.8), b = blueRegion(push, 3.2); assert.ok(b.width > a.width * 1.05 && b.width < a.width * 1.2, `push-in grows within bounds (${a.width} → ${b.width})`);
+  const rise = await local().compose({ source: m.source, storyboard: heroBoard(m, { motion: 'rise', start: 0.5, end: 3.5 }), profile: profile('9:16', 4) }); const r1 = blueRegion(rise, 0.8), r2 = blueRegion(rise, 3.2); assert.ok(r1.cy > r2.cy + 10 && r1.cy - r2.cy < 70, `rise moves up (${r1.cy} → ${r2.cy})`); assert.ok(Math.abs(r1.width - r2.width) < 4, 'rise does not scale');
+  const hold = await local().compose({ source: m.source, storyboard: heroBoard(m, { start: 0.5, end: 3.5 }), profile: profile('9:16', 4) }); assert.ok(Math.abs(blueRegion(hold, 0.8).width - blueRegion(hold, 3.2).width) < 4);
+  const placed = await local().compose({ source: m.source, storyboard: heroBoard(m, { center_x: 0.35, center_y: 0.6, width_fraction: 0.35 }), profile: profile('9:16', 4) }); const pr = blueRegion(placed, 2); assert.ok(Math.abs(pr.cx - 720 * 0.35) < 12 && Math.abs(pr.cy - 1280 * 0.6) < 12 && Math.abs(pr.width - 720 * 0.35 * 0.75) < 12, JSON.stringify(pr));
+});
+test('hero packshot alpha fade-in is gradual, and the hero coexists with the product card and captions at every quoted aspect', { skip: !have }, async () => {
+  const m = heroMedia(); const mk = (fade) => local().compose({ source: m.source, storyboard: heroBoard(m, { start: 1, end: 3, fade_seconds: fade }), profile: profile('9:16', 4) });
+  const faded = blueRegion(await mk(0.8), 1.15), crisp = blueRegion(await mk(0), 1.15); assert.ok(crisp.n > 20000 && faded.n < crisp.n * 0.5, `fade-in is partial early in the window (${faded.n} vs ${crisp.n})`);
+  for (const ratio of ['9:16', '1:1', '4:5', '16:9']) { const out = await local().compose({ source: m.source, storyboard: heroBoard(m, {}, { product_image: m.hero, product_position: 'bottom_right', captions: [{ text: 'Find Fonzo near you', start: 2, end: 3.8 }] }), profile: profile(ratio, 4) }); const [W, H] = SIZES[ratio]; const v = probe(out).streams.filter((s) => s.codec_type === 'video')[0]; assert.equal(v.width, W); assert.equal(v.height, H); }
+});
+test('bubblewrap mode with a hero packshot (runs only where the sandbox is usable, e.g. hosted CI): the hero image is a read-only input and is composited centred inside the sandbox', { skip: !sandboxUsable }, async () => {
+  const m = heroMedia(); const out = await new FfmpegHybridCompositor({ fontFile: FONT }).compose({ source: m.source, storyboard: heroBoard(m, { motion: 'rise', fade_seconds: 0.3 }), profile: profile('9:16', 4) });
+  const mid = blueRegion(out, 2); assert.ok(mid.n > 20000 && Math.abs(mid.cx - 360) < 12, JSON.stringify(mid)); assert.equal(blueRegion(out, 0.5).n, 0); assert.equal(blueRegion(out, 3.6).n, 0);
+});
 // ---- corrective hardening: output symlink/special-file handling, strict output validation, font path, /etc/alternatives bind ----
 test('readRegularOutput accepts only a regular single-link file within the limit; symlinks, directories, FIFOs, hardlinks, empty and oversized files are refused', async () => {
   const d = fs.mkdtempSync(path.join(tmp, 'ro-')); const good = path.join(d, 'out.mp4'); fs.writeFileSync(good, Buffer.alloc(2048, 7)); assert.equal((await readRegularOutput(good, 4096)).length, 2048);
