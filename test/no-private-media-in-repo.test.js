@@ -63,3 +63,13 @@ test('LIMITATION (documented): confidential PLAINTEXT is not detected; only file
   assert.equal(r['notes/transcript.md'], undefined, 'unlabelled confidential plaintext passes: the guard is not a confidentiality clearance'); assert.match(r['notes/labelled.md'], /self-labelled/); assert.match(r['notes/labelled2.txt'], /self-labelled/); assert.equal(r['notes/prose.md'], undefined);
   assert.ok(CANARY.test('PRIVATE - not posted anywhere')); assert.ok(!CANARY.test('private schema assertion'));
 });
+test('hardening round 2: gitlinks, unprefixed/wrapped base64, prefixed zip, extra signatures, package-lock cap, ambiguous names', () => {
+  const b64 = Buffer.alloc(3000, 7).toString('base64'); const wrapped = b64.match(/.{1,76}/g).join('\n');
+  const r = flagged({ 'notes/a.md': b64, 'notes/b.md': wrapped, 'notes/c.md': `data:image/png;charset=utf-8;base64,${b64}`, 'ok.js': 'module.exports = 1;\n',
+    'x/self.exe.txt': Buffer.concat([Buffer.from('MZ stub text\n'), Buffer.from([0x50, 0x4b, 3, 4]), Buffer.alloc(40)]),
+    'a1.dat': Buffer.concat([Buffer.from('BZh9'), Buffer.alloc(40)]), 'a2.dat': Buffer.concat([Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0]), Buffer.alloc(40)]), 'a3.dat': Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.alloc(40)]),
+    'a4.dat': Buffer.concat([Buffer.from([0, 0, 0, 8]), Buffer.from('moov'), Buffer.alloc(40)]), 'package-lock.json': Buffer.alloc(1.2 * 1024 * 1024, 0x20), 'src/ts.ts.js': 'x', 'clip.final.ai': 'x', 'a.b.ts.c': 'x' });
+  for (const f of ['notes/a.md', 'notes/b.md', 'notes/c.md', 'x/self.exe.txt', 'a1.dat', 'a2.dat', 'a3.dat', 'a4.dat', 'package-lock.json', 'clip.final.ai']) assert.ok(r[f], `${f} must be flagged`);
+  assert.equal(r['ok.js'], undefined); assert.equal(r['src/ts.ts.js'], undefined); assert.equal(r['a.b.ts.c'], undefined);
+  const d = tmpRepo({ 'a.js': 'x' }); try { git(d, 'update-index', '--add', '--cacheinfo', `160000,${'a'.repeat(40)},vendor/sub`); const g = scanRepo(d); assert.ok(g.some((x) => x.file === 'vendor/sub' && /gitlink/.test(x.reasons.join())), 'gitlink flagged without throwing'); } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
