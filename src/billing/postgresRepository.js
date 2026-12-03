@@ -714,7 +714,7 @@ class PostgresBillingRepository extends BillingRepository {
     }
   }
 
-  async appendLocked(client, account, input) {
+  async appendLocked(client, account, input, { requireFresh = false } = {}) {
     const intentHash = hashIntent({
       ...input,
       account_id: account.account_id,
@@ -726,7 +726,10 @@ class PostgresBillingRepository extends BillingRepository {
       input.idempotency_key,
       intentHash
     );
-    if (replay) return replay;
+    if (replay) {
+      if (requireFresh) throw new DuplicateFinancialEffectError();
+      return replay;
+    }
 
     await this.rejectDuplicateEffect(client, account.account_id, input);
     await this.verifyAppendAuthority(client, account, input);
@@ -790,7 +793,7 @@ class PostgresBillingRepository extends BillingRepository {
     });
   }
 
-  async createReservation({ execution_class: _executionClass, ...input }) {
+  async createReservation({ execution_class: _executionClass, ...input }, { requireFresh = false } = {}) {
     return this.withTransaction(async (client) => {
       const account = await this.requireLockedAccount(client, input.tenant_id);
       return this.appendLocked(client, account, {
@@ -798,7 +801,7 @@ class PostgresBillingRepository extends BillingRepository {
         entry_type: "reservation",
         balance_delta: 0,
         reserved_delta: input.amount,
-      });
+      }, { requireFresh });
     });
   }
 

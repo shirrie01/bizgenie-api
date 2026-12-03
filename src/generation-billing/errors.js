@@ -37,6 +37,12 @@ class GenerationBillingAuthorityError extends GenerationBillingError {
   }
 }
 
+class GenerationReconciliationRequiredError extends GenerationBillingError {
+  constructor() {
+    super(409, "GENERATION_RECONCILIATION_REQUIRED", "Check the original generation before retrying");
+  }
+}
+
 function responseBody(error, kind) {
   const body = {
     status: "failed",
@@ -61,6 +67,7 @@ function sendGenerationBillingError(error, res, { kind }) {
 module.exports = {
   GenerationBillingAuthorityError,
   GenerationBillingError,
+  GenerationReconciliationRequiredError,
   GenerationBillingUnavailableError,
   GenerationCreditsUnavailableError,
   sendGenerationBillingError,

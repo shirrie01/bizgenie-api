@@ -45,7 +45,7 @@ function toLegacyLabel(c4Class) {
   if (legacy === undefined) {
     throw new EvidenceClassMappingError(
       UNMAPPED_NEW_CLASSES.includes(c4Class)
-        ? 'estimated_suitability has no existing label; founder decision pending'
+        ? 'estimated_suitability is advisory and has no canonical observation label'
         : 'Unknown evidence class',
     );
   }
