@@ -45,5 +45,5 @@ Exact-head independent (Codex) review of every lane; WEB #100 premium-browser an
 
 ## integration/acc-02 (post-freeze, FD lanes A–D merged)
 - Frozen candidate unchanged: code 7b8892b4d919968c02a0ef615f47b9bd29ce1d59.
-- acc-02 CODE head 6b8765b84a2a77e7b124f42127251bac07f3e4f2: local `npm test` 1762 tests, 1750 pass, 0 fail, 12 skipped; journey PASS; 16/16 mutations; PG17.12 full-chain rehearsal ok:true (see REMAINING_DEFECTS 8). Hosted CI dispatched run 47006413949 on this head (result recorded separately once observed).
+- acc-02 CODE head 6b8765b84a2a77e7b124f42127251bac07f3e4f2 (SUPERSEDED, hosted CI run 47006413949 FAILED: PG integration tests broke on a provenance truncate guard; corrected in the next code head recorded below): local `npm test` 1762 tests, 1750 pass, 0 fail, 12 skipped; journey PASS; 16/16 mutations; PG17.12 full-chain rehearsal ok:true (see REMAINING_DEFECTS 8). Hosted CI run 47006413949 on that head FAILED. Corrected code head is 338efd7454772ecd50387656a70477a2a2c173ab (PG17 rehearsal ok:true, chain sha c7cbe60b…, 49 checks); its hosted CI is recorded in the final report.
 - Any later documentation-only commit carries no CI claim. Lane B-2 PR #304 head 884ac2ff (auto PR run 47004802405 success) is an ancestor of this head. No Codex verdict exists on these lanes; Claude reviews are not independent acceptance.
