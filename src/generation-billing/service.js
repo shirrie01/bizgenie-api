@@ -1,8 +1,9 @@
 const { createHash } = require("node:crypto");
-const { InsufficientCreditsError } = require("../billing/errors");
+const { DuplicateFinancialEffectError, InsufficientCreditsError } = require("../billing/errors");
 const { freezeGenerationJob } = require("../generation-jobs");
 const {
   GenerationBillingAuthorityError,
+  GenerationReconciliationRequiredError,
   GenerationBillingUnavailableError,
   GenerationCreditsUnavailableError,
 } = require("./errors");
@@ -22,6 +23,7 @@ function reservationError(error) {
   if (error instanceof InsufficientCreditsError) {
     return new GenerationCreditsUnavailableError();
   }
+  if (error instanceof DuplicateFinancialEffectError) return new GenerationReconciliationRequiredError();
   if (error instanceof GenerationBillingAuthorityError) return error;
   return new GenerationBillingUnavailableError();
 }
@@ -99,7 +101,7 @@ class GenerationBillingOrchestrator {
           transactionCorrelationId: job.request_correlation_id,
           executionClass: job.execution_class,
           idempotencyKey: financialIdempotencyKey("reserve", job.job_id),
-        })
+        }, { requireFresh: true })
         .catch((error) => {
           state.reservationPromise = null;
           throw reservationError(error);
@@ -215,10 +217,16 @@ class GenerationBillingOrchestrator {
     }
     const state = this.stateFor(job);
     this.requireExecutionClass(state, expectedExecutionClass);
+    // A reconstructed reservation is financial evidence only. It grants no
+    // permission to run the original provider callback in this process.
+    if (state.reconstructionPromise && !state.executionPromise) {
+      throw new GenerationReconciliationRequiredError();
+    }
     const reservation = await this.reserve(state);
     const outcome = await this.executeOnce(state, operation);
 
     if (!outcome.ok) {
+      if (outcome.error instanceof GenerationReconciliationRequiredError) throw outcome.error;
       try {
         await this.releaseOnce(state, reservation);
       } catch (_releaseError) {

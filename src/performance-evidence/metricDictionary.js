@@ -1,5 +1,7 @@
 'use strict';
 
+const { Observation } = require('./contract');
+
 const VERSION = 'metric-dictionary.v1';
 const EVIDENCE_CLASSES = Object.freeze(['provider_verified', 'customer_attested', 'estimated_suitability', 'simulated']);
 const definitions = {
@@ -45,4 +47,19 @@ function permitsEvidenceClass(metric, sourceClass, requestedClass = sourceClass)
     metrics[metric].allowed_source_classes.includes(sourceClass);
 }
 
-module.exports = { metricDictionary: Object.freeze({ version: VERSION, metrics }), EVIDENCE_CLASSES, permitsEvidenceClass };
+function connectorSupportsMeasurement(dictionary, observation) {
+  if (!dictionary ||
+      dictionary.version !== observation.measurement_context?.dictionary_version) return false;
+  const metric = Object.hasOwn(metrics, observation.metric) ? metrics[observation.metric] : null;
+  const declared = Object.hasOwn(dictionary.metrics ?? {}, observation.metric)
+    ? dictionary.metrics[observation.metric] : null;
+  const unit = observation.unit;
+  const validUnit = metric?.unit === 'currency'
+    ? Observation.shape.unit.options.includes(unit) && unit !== 'count'
+    : metric?.unit === unit;
+  return validUnit && declared?.unit === unit &&
+    Observation.shape.attribution.options.includes(observation.attribution) &&
+    Array.isArray(declared.attributions) && declared.attributions.includes(observation.attribution);
+}
+
+module.exports = { metricDictionary: Object.freeze({ version: VERSION, metrics }), EVIDENCE_CLASSES, permitsEvidenceClass, connectorSupportsMeasurement };

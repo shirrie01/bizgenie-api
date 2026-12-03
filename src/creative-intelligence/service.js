@@ -1,3 +1,4 @@
+const { projectDnaReadRow, dnaListBody } = require('./dnaRead');
 const {randomUUID}=require('node:crypto');
 const {z}=require('zod');
 const {uuid,identifier}=require('../campaigns/schema');
@@ -17,7 +18,7 @@ class CreativeIntelligenceService{
  async auth(c,actor,scope,write=false){if(!this.enabled)throw new QuoteError('CREATIVE_INTELLIGENCE_UNAVAILABLE',503);await assertPrivateSchema(c,tables,guards);await this.social.authorize(c,actor,scope,write);}
  async dna(actor,scope,input={}){const q=parse(z.object({revision_id:uuid.optional(),limit:z.coerce.number().int().min(1).max(100).default(25),cursor:uuid.optional()}).strict(),input);return this.billing.withTransaction(async c=>{await this.auth(c,actor,scope);const r=await c.query(`select d.dna_id,d.job_id,d.campaign_id,d.variant_id,d.revision_id,d.payload,d.created_at,
  (select a.approval_id from campaign_approval_events a where a.tenant_id=d.tenant_id and a.project_id=d.project_id and a.variant_id=d.variant_id and a.revision_id=d.revision_id and a.decision='approved' order by a.created_at desc,a.approval_id desc limit 1) approval_id
- from creative_content_dna d where d.tenant_id=$1 and d.project_id=$2 and d.brand_id=$3 and ($4::uuid is null or d.revision_id=$4) and ($5::uuid is null or d.dna_id>$5)order by d.dna_id limit $6`,[scope.tenant_id,scope.project_id,scope.brand_id,q.revision_id||null,q.cursor||null,q.limit+1]);return {contract_version:'content-dna-list.v1',dna:r.rows.slice(0,q.limit),next_cursor:r.rows.length>q.limit?r.rows[q.limit-1].dna_id:null};});}
+ from creative_content_dna d where d.tenant_id=$1 and d.project_id=$2 and d.brand_id=$3 and ($4::uuid is null or d.revision_id=$4) and ($5::uuid is null or d.dna_id>$5)order by d.dna_id limit $6`,[scope.tenant_id,scope.project_id,scope.brand_id,q.revision_id||null,q.cursor||null,q.limit+1]);return dnaListBody.parse({contract_version:'content-dna-list.v2',dna:r.rows.slice(0,q.limit).map(projectDnaReadRow),next_cursor:r.rows.length>q.limit?r.rows[q.limit-1].dna_id:null});});}
  async save(actor,scope,input){const b=parse(z.object({experiment_id:uuid.optional(),expected_version:z.number().int().min(0),idempotency_key:identifier,experiment:Experiment}).strict(),input);return this.billing.withTransaction(async c=>{
   await this.auth(c,actor,scope,true);const campaign=(await c.query('select campaign_id from campaigns where tenant_id=$1 and project_id=$2 and brand_id=$3 and campaign_id=$4 for share',[scope.tenant_id,scope.project_id,scope.brand_id,b.experiment.campaign_id])).rows[0];if(!campaign)throw new QuoteError('RESOURCE_NOT_AVAILABLE',404);
   await c.query('select pg_advisory_xact_lock(hashtextextended($1,0))',[digest([scope,actor.auth_user_id,b.experiment_id||b.idempotency_key])]);

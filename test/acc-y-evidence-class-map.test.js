@@ -35,7 +35,7 @@ test('E1: every dictionary class is either mapped or explicitly documented as un
 
 test('E1: estimated_suitability fails closed in both directions', () => {
   assert.throws(() => map.toLegacyLabel('estimated_suitability'), map.EvidenceClassMappingError);
-  assert.throws(() => map.toLegacyLabel('estimated_suitability'), /founder decision/);
+  assert.throws(() => map.toLegacyLabel('estimated_suitability'), /advisory/);
   assert.throws(() => map.toC4Class('ESTIMATED_SUITABILITY'), map.EvidenceClassMappingError);
 });
 

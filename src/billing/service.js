@@ -217,7 +217,7 @@ class BillingService {
     transactionCorrelationId,
     executionClass: requestedClass,
     idempotencyKey,
-  }) {
+  }, { requireFresh = false } = {}) {
     const price = await this.resolveExecutionCreditCost({
       tenantId,
       executionClass: requestedClass,
@@ -231,7 +231,7 @@ class BillingService {
       execution_id: parseIdentifier(executionId),
       transaction_correlation_id: parseIdentifier(transactionCorrelationId),
       idempotency_key: parseIdentifier(idempotencyKey),
-    });
+    }, { requireFresh });
   }
 
   async releaseReservation({ tenantId, reservationEntryId, idempotencyKey }) {

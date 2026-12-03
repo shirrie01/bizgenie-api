@@ -48,7 +48,7 @@ async function fixture() {
   const keys = [];
   for (const method of ['createReservation', 'finalizeDebit', 'releaseReservation']) {
     const original = billingService[method].bind(billingService);
-    billingService[method] = (input) => { keys.push([method, input.idempotencyKey]); return original(input); };
+    billingService[method] = (input, ...options) => { keys.push([method, input.idempotencyKey]); return original(input, ...options); };
   }
   return { repository, billingService, keys };
 }
@@ -76,7 +76,7 @@ test('G1: a fresh orchestrator replaying a settled job (state lost) does not dou
 
   // Replay bypassing the first orchestrator's own state dedupe.
   const second = new GenerationBillingOrchestrator({ billingService: f.billingService });
-  await second.execute({ job: job(), expectedExecutionClass: 'text.standard', operation });
+  await assert.rejects(second.execute({ job: job(), expectedExecutionClass: 'text.standard', operation }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
 
   assert.deepEqual(f.repository.listLedger('tenant_a'), before, 'ledger unchanged by the replay');
   assert.deepEqual(await f.billingService.readBalance({ tenantId: 'tenant_a' }), balanceBefore);
@@ -89,7 +89,7 @@ test('G1: a fresh orchestrator replaying a settled job (state lost) does not dou
   assert.equal(byMethod('createReservation')[0], financialIdempotencyKey('reserve', JOB_ID));
   assert.equal(new Set(byMethod('finalizeDebit')).size, 1);
   assert.equal(byMethod('finalizeDebit')[0], financialIdempotencyKey('debit', JOB_ID));
-  assert.equal(providerCalls, 2, 'documented: a fresh orchestrator re-runs the operation; only the ledger is protected here');
+  assert.equal(providerCalls, 1, 'the restarted process cannot invoke the provider');
 });
 
 test('G1: a fresh orchestrator replaying a released (failed) job does not double release', async () => {
@@ -100,11 +100,66 @@ test('G1: a fresh orchestrator replaying a released (failed) job does not double
   const before = f.repository.listLedger('tenant_a');
   assert.equal(before.filter((e) => e.entry_type === 'reservation_release').length, 1);
   const second = new GenerationBillingOrchestrator({ billingService: f.billingService, logger: { error() {} } });
-  await assert.rejects(second.execute({ job: job(), expectedExecutionClass: 'text.standard', operation: failing }));
+  await assert.rejects(second.execute({ job: job(), expectedExecutionClass: 'text.standard', operation: failing }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
   assert.deepEqual(f.repository.listLedger('tenant_a'), before);
   const releaseKeys = f.keys.filter(([n]) => n === 'releaseReservation').map(([, k]) => k);
   assert.ok(releaseKeys.length >= 1);
   assert.deepEqual([...new Set(releaseKeys)], [financialIdempotencyKey('release', JOB_ID)]);
+});
+
+test('FD-01: concurrent workers cannot dispatch again while the original response is pending', async () => {
+  const f = await fixture();
+  const submitters = Array.from({ length: 2 }, () => new GenerationBillingOrchestrator({ billingService: f.billingService }));
+  let calls = 0;
+  let accepted;
+  let complete;
+  const acceptance = new Promise(resolve => { accepted = resolve; });
+  const response = new Promise(resolve => { complete = resolve; });
+  const input = { job: job(), expectedExecutionClass: 'text.standard', operation: async () => {
+    calls++;
+    accepted();
+    return response;
+  } };
+  const first = submitters[0].execute(input);
+  await acceptance;
+  await assert.rejects(submitters[1].execute(input), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+  assert.equal(calls, 1);
+  assert.equal(types(f.repository).filter(type => type === 'debit').length, 0);
+  complete({ status: 'completed' });
+  await first;
+  const callbacks = Array.from({ length: 2 }, () => new GenerationBillingOrchestrator({ billingService: f.billingService }));
+  await Promise.all(callbacks.map(worker => worker.settleSuccessfulExecution({ job: job() })));
+  assert.equal(calls, 1);
+  assert.equal(types(f.repository).filter(type => type === 'debit').length, 1);
+});
+
+test('FD-01: a durable pre-dispatch reservation alone cannot prove the provider was never called', async () => {
+  const f = await fixture();
+  const stopped = new GenerationBillingOrchestrator({ billingService: f.billingService });
+  await stopped.reserve(stopped.stateFor(job()));
+  let calls = 0;
+  const restarted = new GenerationBillingOrchestrator({ billingService: f.billingService });
+  await assert.rejects(restarted.beginExecution({
+    job: job(), expectedExecutionClass: 'text.standard', operation: async () => { calls++; },
+  }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+  assert.equal(calls, 0);
+  assert.deepEqual(types(f.repository), ['admin_adjustment', 'reservation']);
+});
+
+test('FD-01: a lost provider response marked ambiguous keeps credits reserved and blocks a second submission', async () => {
+  const { GenerationReconciliationRequiredError } = require('../src/generation-billing/errors');
+  const f = await fixture();
+  let calls = 0;
+  const input = { job: job(), expectedExecutionClass: 'text.standard', operation: async () => {
+    calls++;
+    throw new GenerationReconciliationRequiredError();
+  } };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const worker = new GenerationBillingOrchestrator({ billingService: f.billingService });
+    await assert.rejects(worker.execute(input), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+  }
+  assert.equal(calls, 1);
+  assert.deepEqual(types(f.repository), ['admin_adjustment', 'reservation']);
 });
 
 // ---- G2 -------------------------------------------------------------------
