@@ -9,9 +9,11 @@
 // Fail closed: the only definitive outcome is an explicit rejection; every other error after the marker is ambiguous.
 const { randomUUID } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { GenerationReconciliationRequiredError } = require('./errors');
+const { GenerationReconciliationRequiredError, GenerationBillingUnavailableError } = require('./errors');
 
-const DEFINITIVE_REJECTION_CODES = Object.freeze(['VIDEO_PROVIDER_REJECTED']);
+// Only these mean "the provider did not and will not act on this request": an explicit provider refusal, or an admission/authority refusal raised BEFORE any request is sent
+// (src/provider-spend/dispatch.js throws the PROVIDER_* codes ahead of dispatch()). Everything else after the marker is ambiguous.
+const DEFINITIVE_REJECTION_CODES = Object.freeze(['VIDEO_PROVIDER_REJECTED', 'IMAGE_PROVIDER_REJECTED', 'PROVIDER_ADMISSION_UNAVAILABLE', 'PROVIDER_COST_ESTIMATE_UNAPPROVED', 'PROVIDER_EXECUTION_AUTHORITY_UNAVAILABLE', 'PROVIDER_EXECUTION_AUTHORITY_STALE']);
 const STATES = Object.freeze(['dispatching', 'accepted', 'rejected', 'ambiguous', 'resolving_generated', 'resolving_not_generated', 'resolved_generated', 'resolved_not_generated']);
 // Awaiting a verified resolution. `resolving_*` is a durable CLAIM taken BEFORE any financial effect (one outcome per job; a crash after the effect leaves the claim to be finished, never reversed).
 const UNRESOLVED_STATES = Object.freeze(['dispatching', 'ambiguous']);
@@ -86,27 +88,56 @@ class PostgresDispatchLedger {
 
 const dispatchMark = (job) => ({ tenantId: job.tenant_id, jobId: job.job_id });
 
-// Runs `call` (the provider request, including parsing its answer) behind a durable marker and classifies any failure.
-//   guard = { ledger } or null. With no ledger the classification still applies (an ambiguous failure never releases credits) but no durable evidence is written.
-// Returns the call's value. Throws the ORIGINAL error for a definitive rejection (the caller may release), or GenerationReconciliationRequiredError for anything ambiguous.
-async function guardedDispatch({ guard = null, job, generationId = null, call, resultRef = (v) => (v && typeof v.provider_job_id === 'string' && REF.test(v.provider_job_id) ? v.provider_job_id : null) }) {
-  if (typeof call !== 'function') throw new TypeError('DISPATCH_CALL_REQUIRED');
+// Startup check shared by every billed provider path (video, image, text): the billing orchestrator and the path's provider guard hold the SAME durable ledger, or neither has one.
+function assertSharedDispatchLedger({ orchestrator, guard, path = 'generation' } = {}) {
+  const a = (orchestrator && orchestrator.dispatchLedger) || null; const b = (guard && guard.ledger) || null;
+  if (!orchestrator || (!a && !b)) return;
+  if (!sameDurableLedger(a, b)) throw new Error(`DISPATCH_LEDGER_MISMATCH: the billing orchestrator and the ${path} provider guard must share the same durable dispatch ledger`);
+}
+
+// One dispatch scope per billed job: the FIRST provider call writes the durable marker (atomically, once per job; an existing marker means a provider call may already have happened),
+// later calls of the same job (text uses two) share it. Every failure is classified; only a definitive refusal may let the caller release credits.
+//   scope.run(call)   runs one provider call behind the marker. Throws the ORIGINAL error for a definitive refusal, GenerationReconciliationRequiredError for anything ambiguous,
+//                     GenerationBillingUnavailableError when the ledger itself cannot be written (nothing is dispatched: fail closed).
+//   scope.finish(ref) closes the marker as `accepted` once the provider phase is over (idempotent, conditional, never overrides rejected/ambiguous).
+// With no ledger (legacy composition) classification still applies, but no durable evidence is written and a restarted worker can never resume (the orchestrator needs the same ledger).
+function createDispatchScope({ guard = null, job, generationId = null } = {}) {
   const ledger = guard && guard.ledger;
   const gid = generationId || (job && job.job_id) || null;
-  const resumed = resumeContext.getStore();
-  if (resumed && !sameDurableLedger(resumed.ledger, ledger)) throw new GenerationReconciliationRequiredError({ jobId: job && job.job_id, generationId: gid }); // before any provider call
-  if (ledger) {
-    const begun = await ledger.begin({ ...dispatchMark(job), generationId: gid });
-    if (!begun.created) throw new GenerationReconciliationRequiredError({ jobId: job.job_id, generationId: (begun.row && begun.row.generation_id) || gid });
-  }
-  let value;
-  try { value = await call(); } catch (error) {
-    if (classifyProviderOutcome(error) === 'definitive') { if (ledger) await ledger.transition({ ...dispatchMark(job), from: ['dispatching'], to: 'rejected' }).catch(() => {}); throw error; }
-    if (ledger) await ledger.transition({ ...dispatchMark(job), from: ['dispatching'], to: 'ambiguous' }).catch(() => {});
-    const e = new GenerationReconciliationRequiredError({ jobId: job && job.job_id, generationId: gid }); e.cause = error; throw e;
-  }
-  if (ledger) await ledger.transition({ ...dispatchMark(job), from: ['dispatching'], to: 'accepted', resultRef: resultRef(value) }).catch(() => {});
+  let began = false; let closed = false;
+  const mark = () => dispatchMark(job);
+  return {
+    async run(call) {
+      if (typeof call !== 'function') throw new TypeError('DISPATCH_CALL_REQUIRED');
+      const resumed = resumeContext.getStore();
+      if (resumed && !sameDurableLedger(resumed.ledger, ledger)) throw new GenerationReconciliationRequiredError({ jobId: job && job.job_id, generationId: gid }); // before any provider call
+      if (ledger && !began) {
+        let begun;
+        try { begun = await ledger.begin({ ...mark(), generationId: gid }); } catch (_error) { throw new GenerationBillingUnavailableError(); }
+        if (!begun.created) throw new GenerationReconciliationRequiredError({ jobId: job.job_id, generationId: (begun.row && begun.row.generation_id) || gid });
+        began = true;
+      }
+      try { return await call(); } catch (error) {
+        if (classifyProviderOutcome(error) === 'definitive') { if (ledger && began && !closed) { closed = true; await ledger.transition({ ...mark(), from: ['dispatching'], to: 'rejected' }).catch(() => {}); } throw error; }
+        if (ledger && began && !closed) { closed = true; await ledger.transition({ ...mark(), from: ['dispatching'], to: 'ambiguous' }).catch(() => {}); }
+        const e = new GenerationReconciliationRequiredError({ jobId: job && job.job_id, generationId: gid }); e.cause = error; throw e;
+      }
+    },
+    async finish(ref = null) {
+      if (!ledger || !began || closed) return;
+      closed = true;
+      await ledger.transition({ ...mark(), from: ['dispatching'], to: 'accepted', resultRef: typeof ref === 'string' && REF.test(ref) ? ref : null }).catch(() => {});
+    },
+  };
+}
+
+// Single-call form (video, image): the call, then the marker closes as accepted with the provider operation id as result_ref.
+async function guardedDispatch({ guard = null, job, generationId = null, call, resultRef = (v) => (v && typeof v.provider_job_id === 'string' && REF.test(v.provider_job_id) ? v.provider_job_id : null) }) {
+  if (typeof call !== 'function') throw new TypeError('DISPATCH_CALL_REQUIRED');
+  const scope = createDispatchScope({ guard, job, generationId });
+  const value = await scope.run(call);
+  await scope.finish(resultRef(value));
   return value;
 }
 
-module.exports = { sameDurableLedger, runAsResumed, DEFINITIVE_REJECTION_CODES, STATES, UNRESOLVED_STATES, CLAIMED_STATES, PENDING_STATES, EVIDENCE_REF, DispatchLedgerError, InMemoryDispatchLedger, PostgresDispatchLedger, classifyProviderOutcome, guardedDispatch };
+module.exports = { sameDurableLedger, runAsResumed, DEFINITIVE_REJECTION_CODES, STATES, UNRESOLVED_STATES, CLAIMED_STATES, PENDING_STATES, EVIDENCE_REF, DispatchLedgerError, InMemoryDispatchLedger, PostgresDispatchLedger, classifyProviderOutcome, guardedDispatch, createDispatchScope, assertSharedDispatchLedger };

@@ -35,7 +35,7 @@ test("draft contract retains one draft provider invocation", () => {
   );
 
   assert.equal(
-    (stageB.match(/await this\.scriptGenerator\(/g) || []).length,
+    (stageB.match(/await (?:this\.scriptGenerator|providerCall)\(/g) || []).length,
     1
   );
   assert.match(stageB, /structuredMode: "draft"/);
@@ -55,5 +55,5 @@ test("launch-quality additions preserve approved claims, billing and single-prov
   const stageB = source.slice(source.indexOf("// Stage B:"), source.indexOf("const generation = {", source.indexOf("// Stage B:")));
   assert.match(stageB, /never invent margins, prices, distribution coverage/);
   assert.match(stageB, /preserving exact approved claims/);
-  assert.equal((stageB.match(/await this\.scriptGenerator\(/g) || []).length, 1);
+  assert.equal((stageB.match(/await (?:this\.scriptGenerator|providerCall)\(/g) || []).length, 1);
 });
