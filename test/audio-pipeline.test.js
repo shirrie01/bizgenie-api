@@ -160,7 +160,7 @@ test('real mix (test-only local isolation): narration + music + sfx become one 4
   await assert.rejects(mixer.mix({ narration: { audio: await gen({ text: 'Unlicensed other bytes' }), licence: narration.licence }, duration_seconds: 3, usage: USE }), (e) => e.code === 'AUDIO_LICENCE_ASSET_MISMATCH');
 });
 test('bubblewrap mode (runs only where the sandbox is usable): the production path mixes and inspects inside the sandbox', { skip: !sandboxUsable }, async () => {
-  const narration = bound('narration', await gen({ duration_seconds: 3, usage: USE })); const r = await new AudioMixer(MO()).mix({ narration, duration_seconds: 3, usage: USE }); assert.equal(r.report.ok, true);
+  const narration = bound('narration', await gen({ duration_seconds: 3 })); const r = await new AudioMixer(MO()).mix({ narration, duration_seconds: 3, usage: USE }); assert.equal(r.report.ok, true);
   assert.equal((await new AudioInspector().inspect(r.audio, { channels: 2 })).ok, true);
 });
 
