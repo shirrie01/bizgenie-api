@@ -40,7 +40,7 @@ test('M-C1 insert: legitimate and legacy intakes keep every right (identical to 
 });
 
 function loaderFor(allowed_uses, intake, now = NOW) {
-  const repository = new InMemoryMediaAssetRepository(); const reads = [];
+  const repository = require('./helpers/acc02-stamp').autoStamp(new InMemoryMediaAssetRepository()); const reads = [];
   const storage = { bucket: 'media-bucket', download: async (x) => { reads.push(x); return png; } };
   return { reads, repository, intake, build: async () => {
     await repository.create({ asset_id: ID, tenant_id: scope.tenant_id, project_id: scope.project_id, brand_id: scope.brand_id, source_kind: 'reference', media_kind: 'image', storage_bucket: 'media-bucket', storage_key: objectKey({ tenantId: scope.tenant_id, projectId: scope.project_id, mediaKind: 'image', assetId: ID, extension: 'png' }), mime_type: 'image/png', allowed_uses, status: 'active', ...(intake ? {} : { internal_release_path: 'platform_reference_ingest' }) /* no intake row: only an approved internal path is releasable (C-4) */, created_at: NOW.toISOString() });
