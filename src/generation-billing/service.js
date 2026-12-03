@@ -7,6 +7,7 @@ const {
   GenerationBillingUnavailableError,
   GenerationCreditsUnavailableError,
 } = require("./errors");
+const { sameDurableLedger, runAsResumed } = require("./dispatch");
 
 function financialIdempotencyKey(operation, jobId) {
   const digest = createHash("sha256")
@@ -215,7 +216,7 @@ class GenerationBillingOrchestrator {
     return state.releasePromise;
   }
 
-  // `resumeIfNotDispatched`: the caller asserts that `operation` runs its provider call through guardedDispatch (writes the durable marker first). Only then may a
+  // `resumeIfNotDispatched`: the dispatch LEDGER the caller's `operation` writes its markers to (guardedDispatch). Only when it is this orchestrator's own ledger may a
   // restarted worker resume an existing reservation that has NO marker. `recover({ job, marker })` returns the original result of an accepted dispatch.
   async beginExecution({ job, expectedExecutionClass, operation, resumeIfNotDispatched = false, recover = null }) {
     if (typeof operation !== "function") {
@@ -236,6 +237,7 @@ class GenerationBillingOrchestrator {
       const resumed = await this.resumeExisting(state, { resumeIfNotDispatched, recover });
       if (resumed.recovered) return resumed.value;
       reservation = resumed.reservation;
+      if (resumed.unmarked) { const run = operation; operation = () => runAsResumed(this.dispatchLedger, run); }
     }
     const outcome = await this.executeOnce(state, operation);
 
@@ -261,10 +263,12 @@ class GenerationBillingOrchestrator {
     try { marker = await this.dispatchLedger.get({ tenantId: job.tenant_id, jobId: job.job_id }); } catch (_error) { throw new GenerationBillingUnavailableError(); }
     if (!marker) {
       // No marker: nothing has dispatched yet. A concurrent resumer is stopped at the atomic marker insert, so at most one provider call can happen.
-      if (!resumeIfNotDispatched) throw refuse(null);
+      // Fail closed: "no marker" means "never dispatched" ONLY if the provider-side guard writes markers to THIS SAME durable ledger. The caller proves that by passing its ledger;
+      // `true`, an absent value or a different ledger is refused (a provider call may have happened without leaving evidence here).
+      if (!sameDurableLedger(resumeIfNotDispatched, this.dispatchLedger)) throw refuse(null);
       const durable = await this.reconstruct(state);
       if (durable.settlement) throw refuse(null);
-      return { recovered: false, reservation: await state.reservationPromise };
+      return { recovered: false, unmarked: true, reservation: await state.reservationPromise };
     }
     if ((marker.state === "accepted" || marker.state === "resolved_generated") && typeof recover === "function") {
       await this.reconstruct(state);

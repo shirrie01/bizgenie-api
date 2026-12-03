@@ -11,7 +11,8 @@ const jobObject = (id, tenant = 'tenant_a', project = 'project_a') => ({ job_id:
 d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 1 }, () => {
   let admin, pool, db, repository, service, clock;
   const names = ['job_1', 'job_2', 'job_3', 'job_4', 'job_5', 'job_6'];
-  const mk = () => new GenerationBillingOrchestrator({ billingService: new BillingService({ repository: new PostgresBillingRepository({ pool, now: () => new Date(NOW) }), now: () => new Date(NOW) }), dispatchLedger: new PostgresDispatchLedger({ pool }), logger: { error() {} } });
+  let ledger; // ONE ledger shared by orchestrators and provider guards (same object, as the router now enforces)
+  const mk = (l = ledger) => new GenerationBillingOrchestrator({ billingService: new BillingService({ repository: new PostgresBillingRepository({ pool, now: () => new Date(NOW) }), now: () => new Date(NOW) }), dispatchLedger: l, logger: { error() {} } });
   const entries = async (job) => (await pool.query("select entry_type from credit_ledger where tenant_id='tenant_a' and generation_id=$1 order by entry_type", [job])).rows.map((r) => r.entry_type);
   before(async () => {
     admin = new Pool({ connectionString: URL_, max: 4 }); db = `acc02_repl_${process.pid}_${Date.now()}`.toLowerCase();
@@ -23,6 +24,7 @@ d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 
   });
   after(async () => { await pool?.end(); if (admin && db) { for (let i = 0; i < 50; i++) { const r = await admin.query('select count(*)::int n from pg_stat_activity where datname=$1', [db]); if (!r.rows[0].n) break; await new Promise((x) => setTimeout(x, 20)); } await admin.query(`drop database if exists ${db}`); } await admin?.end(); });
   beforeEach(async () => {
+    ledger = new PostgresDispatchLedger({ pool, bindingId: 'pg-test' });
     await pool.query('truncate table public.generation_dispatch_markers, public.credit_ledger, public.generation_jobs, public.credit_accounts, public.tenant_entitlements, public.commercial_execution_prices, public.commercial_policies, public.projects, public.tenant_memberships, public.tenants, public.customer_profiles, auth.users restart identity cascade');
     await pool.query('insert into auth.users(id) values($1)', [AUTH]); await pool.query("insert into customer_profiles(auth_user_id,display_name) values($1,'o')", [AUTH]);
     await pool.query("insert into tenants(tenant_id,name,created_by) values('tenant_a','A',$1),('tenant_b','B',$1)", [AUTH]); await pool.query("insert into projects(project_id,tenant_id,name) values('project_a','tenant_a','P'),('project_b','tenant_b','P')");
@@ -41,8 +43,8 @@ d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 
     assert.deepEqual(await entries('job_1'), ['reservation']);
   });
   it('concurrent workers (separate orchestrators, real pool): one reservation, one provider dispatch, the rest get reconciliation', async () => {
-    let calls = 0; const op = () => guardedDispatch({ guard: { ledger: new PostgresDispatchLedger({ pool }) }, job: jobObject('job_2'), generationId: 'gen-2', call: async () => { calls++; await new Promise((r) => setTimeout(r, 80)); return { provider_job_id: 'op-2' }; } });
-    const settled = await Promise.allSettled(Array.from({ length: 8 }, () => mk().beginExecution({ job: jobObject('job_2'), expectedExecutionClass: 'video.normal', operation: op, resumeIfNotDispatched: true })));
+    let calls = 0; const op = () => guardedDispatch({ guard: { ledger }, job: jobObject('job_2'), generationId: 'gen-2', call: async () => { calls++; await new Promise((r) => setTimeout(r, 80)); return { provider_job_id: 'op-2' }; } });
+    const settled = await Promise.allSettled(Array.from({ length: 8 }, () => mk().beginExecution({ job: jobObject('job_2'), expectedExecutionClass: 'video.normal', operation: op, resumeIfNotDispatched: ledger })));
     assert.equal(calls, 1, 'exactly one provider call'); assert.equal(settled.filter((s) => s.status === 'fulfilled').length, 1);
     for (const s of settled.filter((x) => x.status === 'rejected')) assert.equal(s.reason.code, 'GENERATION_RECONCILIATION_REQUIRED');
     assert.equal((await entries('job_2')).filter((t) => t === 'reservation').length, 1); assert.equal((await entries('job_2')).filter((t) => t === 'reservation_release').length, 0);
@@ -50,24 +52,61 @@ d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 
   });
   it('restart after reserve with no marker resumes once; with an ambiguous marker returns reconciliation and never dispatches', async () => {
     const o = mk(); await o.reserve(o.stateFor(jobObject('job_3'))); let calls = 0;
-    const ok = () => guardedDispatch({ guard: { ledger: new PostgresDispatchLedger({ pool }) }, job: jobObject('job_3'), call: async () => { calls++; return { provider_job_id: 'op-3' }; } });
-    await mk().beginExecution({ job: jobObject('job_3'), expectedExecutionClass: 'video.normal', operation: ok, resumeIfNotDispatched: true }); assert.equal(calls, 1);
-    const amb = () => guardedDispatch({ guard: { ledger: new PostgresDispatchLedger({ pool }) }, job: jobObject('job_4'), generationId: 'gen-4', call: async () => { calls++; throw new VideoProviderTimeoutError(); } });
-    await assert.rejects(mk().beginExecution({ job: jobObject('job_4'), expectedExecutionClass: 'video.normal', operation: amb, resumeIfNotDispatched: true }), (e) => e.code === 'GENERATION_RECONCILIATION_REQUIRED' && e.generation_id === 'gen-4');
-    const before_ = calls; await assert.rejects(mk().beginExecution({ job: jobObject('job_4'), expectedExecutionClass: 'video.normal', operation: amb, resumeIfNotDispatched: true }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+    const ok = () => guardedDispatch({ guard: { ledger }, job: jobObject('job_3'), call: async () => { calls++; return { provider_job_id: 'op-3' }; } });
+    await mk().beginExecution({ job: jobObject('job_3'), expectedExecutionClass: 'video.normal', operation: ok, resumeIfNotDispatched: ledger }); assert.equal(calls, 1);
+    const amb = () => guardedDispatch({ guard: { ledger }, job: jobObject('job_4'), generationId: 'gen-4', call: async () => { calls++; throw new VideoProviderTimeoutError(); } });
+    await assert.rejects(mk().beginExecution({ job: jobObject('job_4'), expectedExecutionClass: 'video.normal', operation: amb, resumeIfNotDispatched: ledger }), (e) => e.code === 'GENERATION_RECONCILIATION_REQUIRED' && e.generation_id === 'gen-4');
+    const before_ = calls; await assert.rejects(mk().beginExecution({ job: jobObject('job_4'), expectedExecutionClass: 'video.normal', operation: amb, resumeIfNotDispatched: ledger }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
     assert.equal(calls, before_); assert.deepEqual(await entries('job_4'), ['reservation']);
     assert.equal((await pool.query("select state from generation_dispatch_markers where job_id='job_4'")).rows[0].state, 'ambiguous');
   });
-  it('definitive rejection releases; reconciler resolves an ambiguous marker once, idempotently, after the minimum age', async () => {
-    await assert.rejects(mk().beginExecution({ job: jobObject('job_5'), expectedExecutionClass: 'video.normal', resumeIfNotDispatched: true, operation: () => guardedDispatch({ guard: { ledger: new PostgresDispatchLedger({ pool }) }, job: jobObject('job_5'), call: async () => { throw new VideoProviderRejectedError(); } }) }), { code: 'VIDEO_PROVIDER_REJECTED' });
+  it('definitive rejection releases credits', async () => {
+    await assert.rejects(mk().beginExecution({ job: jobObject('job_5'), expectedExecutionClass: 'video.normal', resumeIfNotDispatched: ledger, operation: () => guardedDispatch({ guard: { ledger }, job: jobObject('job_5'), call: async () => { throw new VideoProviderRejectedError(); } }) }), { code: 'VIDEO_PROVIDER_REJECTED' });
     assert.deepEqual(await entries('job_5'), ['reservation', 'reservation_release'].sort());
-    await assert.rejects(mk().beginExecution({ job: jobObject('job_6'), expectedExecutionClass: 'video.normal', resumeIfNotDispatched: true, operation: () => guardedDispatch({ guard: { ledger: new PostgresDispatchLedger({ pool }) }, job: jobObject('job_6'), call: async () => { throw new VideoProviderTimeoutError(); } }) }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
-    const ledger = new PostgresDispatchLedger({ pool }); const rec = new GenerationReconciler({ ledger, orchestrator: mk(), minAgeMs: 60000 });
-    await assert.rejects(rec.resolve({ job: jobObject('job_6'), outcome: 'not_generated', evidenceRef: 'ops:ticket-6' }), { code: 'RECONCILE_TOO_EARLY' });
-    await pool.query("alter table generation_dispatch_markers disable trigger all"); await pool.query("update generation_dispatch_markers set updated_at=now()-interval '2 minutes' where job_id='job_6'"); await pool.query('alter table generation_dispatch_markers enable trigger all');
-    assert.equal((await rec.listPending()).length, 1);
-    await rec.resolve({ job: jobObject('job_6'), outcome: 'not_generated', evidenceRef: 'ops:ticket-6' }); assert.deepEqual(await entries('job_6'), ['reservation', 'reservation_release'].sort());
-    await assert.rejects(rec.resolve({ job: jobObject('job_6'), outcome: 'generated', evidenceRef: 'ops:ticket-7' }), { code: 'RECONCILE_NOT_PENDING' }); assert.equal((await entries('job_6')).length, 2);
+  });
+  const ambiguousJob = async (id) => { await assert.rejects(mk().beginExecution({ job: jobObject(id), expectedExecutionClass: 'video.normal', resumeIfNotDispatched: ledger, operation: () => guardedDispatch({ guard: { ledger }, job: jobObject(id), call: async () => { throw new VideoProviderTimeoutError(); } }) }), { code: 'GENERATION_RECONCILIATION_REQUIRED' }); await age(id); };
+  const age = async (id) => { await pool.query('alter table generation_dispatch_markers disable trigger all'); await pool.query("update generation_dispatch_markers set updated_at=now()-interval '2 minutes' where job_id=$1", [id]); await pool.query('alter table generation_dispatch_markers enable trigger all'); };
+  const verifier = (outcome, ref = `provider:op-${outcome}`) => async ({ tenantId, jobId }) => ({ verified: true, tenant_id: tenantId, job_id: jobId, outcome, evidence_ref: ref });
+  const rec = (v, orch = mk()) => new GenerationReconciler({ ledger, orchestrator: orch, minAgeMs: 60000, evidenceVerifier: v });
+  it('reconciler: unavailable without a verifier, refuses unverified evidence, bounded by age, tenant-scoped scan', async () => {
+    await ambiguousJob('job_6');
+    await assert.rejects(rec(null).resolve({ job: jobObject('job_6') }), { code: 'RECONCILE_UNAVAILABLE' });
+    await assert.rejects(rec(async () => ({ verified: false })).resolve({ job: jobObject('job_6') }), { code: 'RECONCILE_EVIDENCE_UNVERIFIED' });
+    assert.deepEqual(await entries('job_6'), ['reservation']);
+    await pool.query("update generation_dispatch_markers set updated_at=now() where job_id='job_1'"); // not aged: seed + check too early
+    await ledger.begin({ tenantId: 'tenant_a', jobId: 'job_1', generationId: 'g' });
+    await assert.rejects(rec(verifier('not_generated')).resolve({ job: jobObject('job_1') }), { code: 'RECONCILE_TOO_EARLY' });
+    await ledger.begin({ tenantId: 'tenant_b', jobId: 'job_x', generationId: 'g' }); await age('job_x');
+    assert.deepEqual((await rec(null).listPending({ tenantId: 'tenant_a' })).map((r) => [r.tenant_id, r.job_id]), [['tenant_a', 'job_6']]);
+    assert.deepEqual((await rec(null).listPending({ tenantId: 'tenant_b' })).map((r) => r.job_id), ['job_x']);
+    await assert.rejects(rec(null).listPending({}), { code: 'RECONCILE_TENANT_REQUIRED' }); await assert.rejects(ledger.listPending({ olderThanMs: 0, limit: 10 }), { code: 'DISPATCH_TENANT_REQUIRED' });
+    assert.deepEqual(await rec(verifier('not_generated', 'ops:ticket-6')).resolve({ job: jobObject('job_6') }), { job_id: 'job_6', state: 'resolved_not_generated' });
+    assert.deepEqual(await entries('job_6'), ['reservation', 'reservation_release'].sort());
+  });
+  it('conflicting concurrent resolutions on PostgreSQL: one outcome, one financial effect', async () => {
+    for (const id of ['job_2', 'job_3', 'job_4']) {
+      await ambiguousJob(id);
+      const results = await Promise.allSettled([...Array.from({ length: 4 }, () => rec(verifier('generated')).resolve({ job: jobObject(id) })), ...Array.from({ length: 4 }, () => rec(verifier('not_generated')).resolve({ job: jobObject(id) }))]);
+      const types = await entries(id); const debit = types.includes('debit'), release = types.includes('reservation_release');
+      assert.equal(debit !== release, true, `exactly one of debit/release: ${types}`); assert.equal(types.filter((t) => t === 'debit' || t === 'reservation_release').length, 1);
+      const m = await ledger.get({ tenantId: 'tenant_a', jobId: id }); assert.equal(m.state, debit ? 'resolved_generated' : 'resolved_not_generated');
+      const lost = results.filter((r) => r.status === 'rejected'); assert.ok(lost.length >= 1); for (const l of lost) assert.match(l.reason.code, /^RECONCILE_(CONFLICT|IN_PROGRESS|NOT_PENDING)$/);
+    }
+  });
+  it('crash between settlement and the terminal marker transition on PostgreSQL: claim survives, same proof finishes, other outcome refused', async () => {
+    await ambiguousJob('job_5'); const crashing = Object.create(ledger); let crash = true;
+    crashing.transition = async (a) => { if (crash && /^resolved_/.test(a.to)) { crash = false; throw new Error('process died after settlement'); } return ledger.transition(a); };
+    await assert.rejects(new GenerationReconciler({ ledger: crashing, orchestrator: mk(crashing), minAgeMs: 60000, evidenceVerifier: verifier('generated') }).resolve({ job: jobObject('job_5') }), /process died/);
+    assert.equal((await ledger.get({ tenantId: 'tenant_a', jobId: 'job_5' })).state, 'resolving_generated'); assert.deepEqual(await entries('job_5'), ['debit', 'reservation']);
+    await assert.rejects(rec(verifier('not_generated')).resolve({ job: jobObject('job_5') }), { code: 'RECONCILE_CONFLICT' }); assert.deepEqual(await entries('job_5'), ['debit', 'reservation']);
+    assert.deepEqual(await rec(verifier('generated')).resolve({ job: jobObject('job_5') }), { job_id: 'job_5', state: 'resolved_generated' }); assert.deepEqual(await entries('job_5'), ['debit', 'reservation']);
+  });
+  it('negative restart under PARTIAL configuration on PostgreSQL: orchestrator has the ledger, the provider guard does not; no duplicate provider call', async () => {
+    let calls = 0; const unguarded = async () => { const { guardedDispatch: g } = require('../src/generation-billing'); return g({ guard: null, job: jobObject('job_6'), call: async () => { calls++; throw new VideoProviderTimeoutError(); } }); };
+    await assert.rejects(mk().beginExecution({ job: jobObject('job_6'), expectedExecutionClass: 'video.normal', operation: unguarded, resumeIfNotDispatched: null }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+    assert.equal(await ledger.get({ tenantId: 'tenant_a', jobId: 'job_6' }), null);
+    for (const claim of [ledger, true, undefined]) await assert.rejects(mk().beginExecution({ job: jobObject('job_6'), expectedExecutionClass: 'video.normal', operation: unguarded, resumeIfNotDispatched: claim }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+    assert.equal(calls, 1, 'one provider call across every restart, even when the caller claims the shared ledger'); assert.deepEqual(await entries('job_6'), ['reservation']);
   });
   it('marker table: atomic begin under concurrency, tenant isolation, and the state machine is enforced by the database', async () => {
     const l = new PostgresDispatchLedger({ pool }); const r = await Promise.all(Array.from({ length: 12 }, () => l.begin({ tenantId: 'tenant_a', jobId: 'job_1', generationId: 'g' }))); assert.equal(r.filter((x) => x.created).length, 1);
@@ -76,6 +115,11 @@ d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 
     await assert.rejects(pool.query("update generation_dispatch_markers set state='ambiguous' where tenant_id='tenant_a' and job_id='job_1'"), /illegal generation_dispatch_markers transition/);
     await assert.rejects(pool.query("update generation_dispatch_markers set generation_id='x' where tenant_id='tenant_a' and job_id='job_1'"), /immutable/);
     await assert.rejects(pool.query("delete from generation_dispatch_markers where tenant_id='tenant_a' and job_id='job_1'"), /never deleted/);
+    await assert.rejects(pool.query("update generation_dispatch_markers set state='resolved_generated' where tenant_id='tenant_b' and job_id='job_1'"), /illegal generation_dispatch_markers transition/, 'no direct dispatching -> resolved');
+    assert.ok(await l.transition({ tenantId: 'tenant_b', jobId: 'job_1', from: ['dispatching'], to: 'resolving_generated', evidenceRef: 'provider:a' }));
+    await assert.rejects(pool.query("update generation_dispatch_markers set state='resolved_not_generated' where tenant_id='tenant_b' and job_id='job_1'"), /illegal generation_dispatch_markers transition/, 'a claim is never reversed');
+    await assert.rejects(pool.query("update generation_dispatch_markers set evidence_ref='provider:b' where tenant_id='tenant_b' and job_id='job_1'"), /write-once/);
+    assert.equal(await l.transition({ tenantId: 'tenant_b', jobId: 'job_1', from: ['resolving_generated'], to: 'resolved_generated', evidenceRef: 'provider:b' }), null, 'transition refuses different evidence');
     for (const role of ['anon', 'authenticated', 'service_role']) assert.equal((await pool.query("select has_table_privilege($1,'public.generation_dispatch_markers','select,insert,update,delete') ok", [role])).rows[0].ok, false);
   });
 });

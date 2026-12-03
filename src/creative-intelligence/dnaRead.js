@@ -46,4 +46,10 @@ function publicEvaluation(evaluation) {
   return { ...evaluation, arms: evaluation.arms.map((arm) => (arm && typeof arm === 'object' ? { ...arm, dna: publicDnaPayload(arm.dna) } : arm)) };
 }
 
-module.exports = { projectDnaReadRow, dnaListBody, publicDnaPayload, publicEvaluation };
+// Stored recommendation payloads copied `arms` (with raw DNA) from evaluations written before the public projection existed. Applied on every read of such a payload.
+function publicRecommendationPayload(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.arms)) return payload ?? null;
+  return { ...payload, arms: publicEvaluation(payload).arms };
+}
+
+module.exports = { projectDnaReadRow, dnaListBody, publicDnaPayload, publicEvaluation, publicRecommendationPayload };
