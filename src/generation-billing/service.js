@@ -1,11 +1,13 @@
 const { createHash } = require("node:crypto");
-const { InsufficientCreditsError } = require("../billing/errors");
+const { DuplicateFinancialEffectError, InsufficientCreditsError } = require("../billing/errors");
 const { freezeGenerationJob } = require("../generation-jobs");
 const {
   GenerationBillingAuthorityError,
+  GenerationReconciliationRequiredError,
   GenerationBillingUnavailableError,
   GenerationCreditsUnavailableError,
 } = require("./errors");
+const { sameDurableLedger, runAsResumed } = require("./dispatch");
 
 function financialIdempotencyKey(operation, jobId) {
   const digest = createHash("sha256")
@@ -18,10 +20,11 @@ function jobFingerprint(job) {
   return JSON.stringify(job);
 }
 
-function reservationError(error) {
+function reservationError(error, job = null) {
   if (error instanceof InsufficientCreditsError) {
     return new GenerationCreditsUnavailableError();
   }
+  if (error instanceof DuplicateFinancialEffectError) return new GenerationReconciliationRequiredError({ jobId: job && job.job_id });
   if (error instanceof GenerationBillingAuthorityError) return error;
   return new GenerationBillingUnavailableError();
 }
@@ -31,6 +34,7 @@ class GenerationBillingOrchestrator {
     billingService,
     qualifiesForRefund = () => false,
     logger = console,
+    dispatchLedger = null,
   }) {
     if (!billingService) {
       throw new TypeError("A billing service is required");
@@ -43,6 +47,9 @@ class GenerationBillingOrchestrator {
     this.billingService = billingService;
     this.qualifiesForRefund = qualifiesForRefund;
     this.logger = logger;
+    // Optional durable dispatch-start ledger (see ./dispatch.js). With it, a restarted worker may resume a reservation that was provably never dispatched,
+    // and may return the original result of an accepted dispatch. Without it the BG-ACC-02 FD-01 fence applies unchanged (every replay needs reconciliation).
+    this.dispatchLedger = dispatchLedger;
     this.states = new Map();
   }
 
@@ -99,10 +106,10 @@ class GenerationBillingOrchestrator {
           transactionCorrelationId: job.request_correlation_id,
           executionClass: job.execution_class,
           idempotencyKey: financialIdempotencyKey("reserve", job.job_id),
-        })
+        }, { requireFresh: true })
         .catch((error) => {
           state.reservationPromise = null;
-          throw reservationError(error);
+          throw reservationError(error, job);
         });
     }
     return state.reservationPromise;
@@ -209,16 +216,33 @@ class GenerationBillingOrchestrator {
     return state.releasePromise;
   }
 
-  async beginExecution({ job, expectedExecutionClass, operation }) {
+  // `resumeIfNotDispatched`: the dispatch LEDGER the caller's `operation` writes its markers to (guardedDispatch). Only when it is this orchestrator's own ledger may a
+  // restarted worker resume an existing reservation that has NO marker. `recover({ job, marker })` returns the original result of an accepted dispatch.
+  async beginExecution({ job, expectedExecutionClass, operation, resumeIfNotDispatched = false, recover = null }) {
     if (typeof operation !== "function") {
       throw new TypeError("A generation execution operation is required");
     }
     const state = this.stateFor(job);
     this.requireExecutionClass(state, expectedExecutionClass);
-    const reservation = await this.reserve(state);
+    // A reconstructed reservation is financial evidence only. It grants no
+    // permission to run the original provider callback in this process.
+    if (state.reconstructionPromise && !state.executionPromise) {
+      throw new GenerationReconciliationRequiredError({ jobId: state.job.job_id });
+    }
+    let reservation;
+    try {
+      reservation = await this.reserve(state);
+    } catch (error) {
+      if (!(error instanceof GenerationReconciliationRequiredError) || !this.dispatchLedger || state.executionPromise) throw error;
+      const resumed = await this.resumeExisting(state, { resumeIfNotDispatched, recover });
+      if (resumed.recovered) return resumed.value;
+      reservation = resumed.reservation;
+      if (resumed.unmarked) { const run = operation; operation = () => runAsResumed(this.dispatchLedger, run); }
+    }
     const outcome = await this.executeOnce(state, operation);
 
     if (!outcome.ok) {
+      if (outcome.error instanceof GenerationReconciliationRequiredError) throw outcome.error;
       try {
         await this.releaseOnce(state, reservation);
       } catch (_releaseError) {
@@ -230,6 +254,30 @@ class GenerationBillingOrchestrator {
     }
 
     return outcome.value;
+  }
+
+  async resumeExisting(state, { resumeIfNotDispatched, recover }) {
+    const job = state.job;
+    const refuse = (marker) => new GenerationReconciliationRequiredError({ jobId: job.job_id, generationId: marker && marker.generation_id });
+    let marker;
+    try { marker = await this.dispatchLedger.get({ tenantId: job.tenant_id, jobId: job.job_id }); } catch (_error) { throw new GenerationBillingUnavailableError(); }
+    if (!marker) {
+      // No marker: nothing has dispatched yet. A concurrent resumer is stopped at the atomic marker insert, so at most one provider call can happen.
+      // Fail closed: "no marker" means "never dispatched" ONLY if the provider-side guard writes markers to THIS SAME durable ledger. The caller proves that by passing its ledger;
+      // `true`, an absent value or a different ledger is refused (a provider call may have happened without leaving evidence here).
+      if (!sameDurableLedger(resumeIfNotDispatched, this.dispatchLedger)) throw refuse(null);
+      const durable = await this.reconstruct(state);
+      if (durable.settlement) throw refuse(null);
+      return { recovered: false, unmarked: true, reservation: await state.reservationPromise };
+    }
+    if ((marker.state === "accepted" || marker.state === "resolved_generated") && typeof recover === "function") {
+      await this.reconstruct(state);
+      let value;
+      try { value = await recover({ job, marker }); } catch (_error) { throw refuse(marker); }
+      state.executionPromise = Promise.resolve({ ok: true, value });
+      return { recovered: true, value };
+    }
+    throw refuse(marker);
   }
 
   async settleSuccessfulExecution({ job }) {

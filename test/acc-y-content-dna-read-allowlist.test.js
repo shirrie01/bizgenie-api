@@ -24,7 +24,7 @@ const WRAPPER_FIELDS = ['generation_profile', 'source_assets'];
 const GENERATION_PROFILE_FIELDS = ['id', 'provider_model', 'version'];
 const SOURCE_ASSET_FIELDS = ['asset_id', 'generation', 'media_kind', 'mime_type', 'sha256'];
 // Fields NOT listed by the contract file today (the gap).
-const UNDOCUMENTED = ['generation_profile.provider_model', 'source_assets', 'source_assets[].sha256', 'source_assets[].generation'];
+
 
 const dnaBody = { creative_target: 'x', hook: 'h' };
 const referenceBinding = { asset_id: 'a1', mime_type: 'image/png', media_kind: 'image', generation: 3, sha256: 'ab'.repeat(32) };
@@ -58,7 +58,11 @@ async function writtenPayload() {
 
 test('E4: content-dna read selects exactly the pinned row columns', async () => {
   let sql;
-  const rows = [{ dna_id: 'd', job_id: 'j', campaign_id: 'c', variant_id: 'v', revision_id: 'r', payload: {}, created_at: 'now', approval_id: null }];
+  const id = '11111111-1111-4111-8111-111111111111';
+  const rows = [{ dna_id: id, job_id: 'j', campaign_id: id, variant_id: id, revision_id: id,
+    payload: { ...require('../src/creative-intelligence/schema').unknownDna(), provenance: 'unclassified',
+      verified_against_output: false, source_assets: [referenceBinding], generation_profile: { provider_model: 'private' } },
+    created_at: new Date('2026-08-20T00:00:00Z'), approval_id: null }];
   const client = {
     async query(text, args) {
       if (text.includes('pg_trigger')) return { rows: triggerRows(args[0]) };
@@ -74,8 +78,10 @@ test('E4: content-dna read selects exactly the pinned row columns', async () => 
   });
   const out = await svc.dna({ auth_user_id: 'u' }, { tenant_id: 't', project_id: 'p', brand_id: 'b' }, {});
   assert.deepEqual(Object.keys(out).sort(), ['contract_version', 'dna', 'next_cursor']);
-  assert.equal(out.contract_version, 'content-dna-list.v1');
+  assert.equal(out.contract_version, 'content-dna-list.v2');
   assert.deepEqual(Object.keys(out.dna[0]).sort(), ROW_FIELDS);
+  assert.equal(out.dna[0].payload.provenance, 'unclassified');
+  for (const key of WRAPPER_FIELDS) assert.ok(!Object.hasOwn(out.dna[0].payload, key));
   const select = sql.slice(sql.indexOf('select') + 6, sql.indexOf('from creative_content_dna d')).replace(/\(select[\s\S]*?limit 1\)\s*approval_id/, 'approval_id');
   const cols = select.split(',').map((s) => s.trim().replace(/^d\./, '')).filter(Boolean).sort();
   assert.deepEqual(cols, ROW_FIELDS, 'the SELECT list changed: update the allow-list deliberately');
@@ -91,14 +97,10 @@ test('E4: stored payload (returned whole by the read) is an allow-listed shape t
   assert.equal(payload.source_assets[0].sha256, referenceBinding.sha256);
 });
 
-test('E4 GAP FLAG: the contract file does not document the exposed provider_model / source_assets fields', () => {
-  const text = fs.readFileSync(contractPath, 'utf8');
-  const contract = JSON.parse(text);
-  const dnaEndpoint = contract.endpoints.find((e) => e.path.endsWith('/content-dna'));
-  // The contract names only the record container and pagination field, no field list.
-  assert.deepEqual(Object.keys(dnaEndpoint).sort(), ['method', 'optional_query', 'pagination_field', 'path', 'record_field', 'response_version']);
-  for (const name of ['provider_model', 'source_assets', 'sha256', 'generation_profile', 'approval_id']) {
-    assert.ok(!text.includes(name), `${name} is now documented: the gap is closed, update this test and Y.md`);
-  }
-  assert.ok(UNDOCUMENTED.length > 0);
+test('FD-02: Content DNA contract pins the response version, fields and error statuses', () => {
+  const contract = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+  const endpoint = contract.endpoints.find((entry) => entry.path.endsWith('/content-dna'));
+  assert.equal(endpoint.response_version, 'content-dna-list.v2');
+  assert.deepEqual(endpoint.row_fields.slice().sort(), ROW_FIELDS);
+  assert.deepEqual(endpoint.error_statuses, [400, 401, 404, 503]);
 });
