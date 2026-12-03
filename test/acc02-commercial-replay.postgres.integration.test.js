@@ -122,4 +122,21 @@ d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 
     assert.equal(await l.transition({ tenantId: 'tenant_b', jobId: 'job_1', from: ['resolving_generated'], to: 'resolved_generated', evidenceRef: 'provider:b' }), null, 'transition refuses different evidence');
     for (const role of ['anon', 'authenticated', 'service_role']) assert.equal((await pool.query("select has_table_privilege($1,'public.generation_dispatch_markers','select,insert,update,delete') ok", [role])).rows[0].ok, false);
   });
+  it('P0 accepted video operation + record write failure: fresh orchestrator and fresh ledger/repository objects repair the durable row from the trusted marker, no resubmit, exactly one debit', async () => {
+    const { PostgresVideoGenerationRepository } = require('../src/video-generation/repository'); const { VideoGenerationService } = require('../src/video-generation/service');
+    const request = { generation_id: 'gen-p0', execution_id: 'exec-p0', transaction_correlation_id: 'corr-p0', user_id: AUTH, project_id: 'project_a', topic: 'synthetic', video_purpose: 'teaser', quality: 'normal', aspect_ratio: '16:9', duration_seconds: 8 };
+    const stats = { submits: 0 }; const provider = { submit: async () => { stats.submits++; return { provider: 'synthetic', provider_job_id: 'op-p0', provider_model: 'm1' }; }, poll: async (r) => ({ status: 'completed', provider: 'synthetic', provider_job_id: r.provider_job_id, provider_model: 'm1', asset_source: { location: 'gs://b/x.mp4', mime_type: 'video/mp4', duration_seconds: 8, container: 'mp4' } }) };
+    const build = (failFirst) => { const repo = new PostgresVideoGenerationRepository({ pool }); if (failFirst) { const u = repo.update.bind(repo); let n = 0; repo.update = async (...a) => { if (a[1].status === 'submitted' && n++ === 0) throw new Error('db write failed'); return u(...a); }; }
+      const svc = new VideoGenerationService({ repository: repo, provider, assetStore: {}, referenceAssetLoader: {}, brandBrainRepository: {}, dispatchGuard: { ledger } }); svc.resolveContext = async () => ({}); svc.resolveProviderInputs = async () => ({ inputImage: undefined, referenceAssets: [] }); svc.persistCompletedAsset = async () => ({ location: 'gs://b/x.mp4', mime_type: 'video/mp4', duration_seconds: 8, container: 'mp4' }); return svc; };
+    const run = (svc, o = mk()) => o.beginExecution({ job: jobObject('job_5'), expectedExecutionClass: 'video.normal', operation: () => svc.submit(request, { job: jobObject('job_5') }), resumeIfNotDispatched: ledger, recover: () => svc.recoverAccepted('gen-p0', jobObject('job_5')) });
+    await assert.rejects(run(build(true)), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+    const row = async () => (await pool.query("select status, provider_job_id from video_generations where generation_id='gen-p0'")).rows[0];
+    assert.deepEqual(await row(), { status: 'queued', provider_job_id: null }); assert.equal((await ledger.get({ tenantId: 'tenant_a', jobId: 'job_5' })).state, 'accepted'); assert.deepEqual(await entries('job_5'), ['reservation']);
+    const fresh = build(false); const rec = await run(fresh, mk(new PostgresDispatchLedger({ pool, bindingId: 'pg-test' }))); assert.equal(rec.provider_job_id, 'op-p0'); assert.equal(stats.submits, 1);
+    assert.deepEqual(await row(), { status: 'submitted', provider_job_id: 'op-p0' });
+    const polled = await fresh.poll('gen-p0'); assert.equal(polled.status, 'completed');
+    for (let i = 0; i < 3; i++) await mk().settleSuccessfulExecution({ job: jobObject('job_5') });
+    assert.deepEqual(await entries('job_5'), ['debit', 'reservation']); assert.equal(stats.submits, 1);
+    await assert.rejects(fresh.recoverAccepted('gen-p0', jobObject('job_5', 'tenant_b', 'project_b')), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+  });
 });
