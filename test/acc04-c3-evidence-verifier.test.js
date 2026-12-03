@@ -31,10 +31,9 @@ const videoRequest = { generation_id: 'gen-v1', execution_id: 'exec-1', transact
 const expectCode = (code) => (e) => e && e.code === code;
 
 const OPN = 'projects/p/locations/us-central1/publishers/google/models/m/operations/op-9';
-async function ambiguousWithRef(ref = OPN) { // provider accepted (marker has the operation id) but nothing settled: reservation held
+async function acceptedHeld(ref = OPN) { // provider accepted (marker has the operation id) but nothing settled: reservation held
   const f = await fixture();
   await f.worker().beginExecution({ job: job(), expectedExecutionClass: 'video.normal', resumeIfNotDispatched: f.ledger, operation: async () => { await guardedDispatch({ guard: { ledger: f.ledger }, job: job(), generationId: 'gen-v1', call: async () => ({ provider_job_id: ref }) }); throw new GenerationReconciliationRequiredError({ jobId: JOB_ID, generationId: 'gen-v1' }); } }).catch(() => {});
-  await f.ledger.transition({ tenantId: 'tenant_a', jobId: JOB_ID, from: ['accepted'], to: 'ambiguous' }).catch(() => {}); // an accepted-but-unsettled operation awaiting evidence
   f.clock.t += 61000; return f;
 }
 const rec = { tenant_id: 'tenant_a', generation_job_id: JOB_ID, generation_id: 'gen-v1', quality: 'normal', aspect_ratio: '16:9', duration_seconds: 8, transaction_correlation_id: 'c' };
@@ -48,25 +47,25 @@ test('C3 capability matrix is honest: only Veo can prove anything, and never "no
   assert.equal(PROVIDER_CAPABILITIES['openai-image'].can_prove_generated, false); assert.equal(PROVIDER_CAPABILITIES['google-vertex-text'].can_prove_generated, false);
 });
 test('C3 verified Veo completion resolves exactly once through the real reconciler, bound evidence ref, audit trail, restart-safe', async () => {
-  const f = await ambiguousWithRef(); const events = []; const p = poller('completed'); const v = verifierFor2(p, { audit: (e) => events.push(e) });
+  const f = await acceptedHeld(); const events = []; const p = poller('completed'); const v = verifierFor2(p, { audit: (e) => events.push(e) });
   const r = (verifier) => new GenerationReconciler({ ledger: f.ledger, orchestrator: f.worker(), minAgeMs: 60000, evidenceVerifier: verifier, now: () => new Date(f.clock.t) });
-  const out = await r(v).resolve({ job: job() }); assert.equal(out.state, 'resolved_generated');
+  const out = await r(v).resolveAccepted({ job: job() }); assert.equal(out.state, 'resolved_generated');
   const m = await marker(f); assert.match(m.evidence_ref, /^google-vertex-ai-veo:[0-9a-f]{32}$/); assert.deepEqual(f.types(), ['debit', 'reservation']);
-  await assert.rejects(r(v).resolve({ job: job() }), (e) => e.code === 'RECONCILE_NOT_PENDING'); assert.deepEqual(f.types(), ['debit', 'reservation']);
+  assert.equal((await r(v).resolveAccepted({ job: job() })).state, 'resolved_generated'); assert.deepEqual(f.types(), ['debit', 'reservation'], 'second run is idempotent');
   assert.equal(events.filter((e) => e.decision === 'verified').length, 1); assert.equal(events[0].provenance, 'veo.fetch_predict_operation');
 });
 test('C3 anything short of proof stays unresolved with the reservation held (running, failed, no operation id, provider down, wrong operation, wrong provider key)', async () => {
   const cases = [['processing', {}], ['failed', {}], ['completed', { id: 'other-op' }]];
-  for (const [status, o] of cases) { const f = await ambiguousWithRef(); const rc = new GenerationReconciler({ ledger: f.ledger, orchestrator: f.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(poller(status, o)), now: () => new Date(f.clock.t) });
-    await assert.rejects(rc.resolve({ job: job() }), (e) => e.code === 'RECONCILE_EVIDENCE_UNVERIFIED'); assert.deepEqual(f.types(), ['reservation'], status); assert.equal((await marker(f)).state, 'ambiguous'); }
-  const down = { poll: async () => { throw new Error('timeout'); } }; const g = await ambiguousWithRef();
-  await assert.rejects(new GenerationReconciler({ ledger: g.ledger, orchestrator: g.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(down), now: () => new Date(g.clock.t) }).resolve({ job: job() }), (e) => e.code === 'RECONCILE_EVIDENCE_UNVERIFIED'); assert.deepEqual(g.types(), ['reservation']);
+  for (const [status, o] of cases) { const f = await acceptedHeld(); const rc = new GenerationReconciler({ ledger: f.ledger, orchestrator: f.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(poller(status, o)), now: () => new Date(f.clock.t) });
+    await assert.rejects(rc.resolveAccepted({ job: job() }), (e) => e.code === 'RECONCILE_EVIDENCE_UNVERIFIED'); assert.deepEqual(f.types(), ['reservation'], status); assert.equal((await marker(f)).state, 'accepted'); }
+  const down = { poll: async () => { throw new Error('timeout'); } }; const g = await acceptedHeld();
+  await assert.rejects(new GenerationReconciler({ ledger: g.ledger, orchestrator: g.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(down), now: () => new Date(g.clock.t) }).resolveAccepted({ job: job() }), (e) => e.code === 'RECONCILE_EVIDENCE_UNVERIFIED'); assert.deepEqual(g.types(), ['reservation']);
   const noRef = await fixture(); await noRef.worker().beginExecution({ job: job(), expectedExecutionClass: 'video.normal', resumeIfNotDispatched: noRef.ledger, operation: () => guardedDispatch({ guard: { ledger: noRef.ledger }, job: job(), generationId: 'gen-v1', call: async () => { throw new VideoProviderTimeoutError(); } }) }).catch(() => {}); noRef.clock.t += 61000;
   await assert.rejects(new GenerationReconciler({ ledger: noRef.ledger, orchestrator: noRef.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(poller('completed')), now: () => new Date(noRef.clock.t) }).resolve({ job: job() }), (e) => e.code === 'RECONCILE_EVIDENCE_UNVERIFIED'); assert.deepEqual(noRef.types(), ['reservation']);
-  for (const key of ['openai-image', 'unknown-provider']) { const h = await ambiguousWithRef(); await assert.rejects(new GenerationReconciler({ ledger: h.ledger, orchestrator: h.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(poller('completed'), { key }), now: () => new Date(h.clock.t) }).resolve({ job: job() }), (e) => e.code === 'RECONCILE_EVIDENCE_UNVERIFIED'); assert.deepEqual(h.types(), ['reservation']); }
+  for (const key of ['openai-image', 'unknown-provider']) { const h = await acceptedHeld(); await assert.rejects(new GenerationReconciler({ ledger: h.ledger, orchestrator: h.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(poller('completed'), { key }), now: () => new Date(h.clock.t) }).resolveAccepted({ job: job() }), (e) => e.code === 'RECONCILE_EVIDENCE_UNVERIFIED'); assert.deepEqual(h.types(), ['reservation']); }
 });
 test('C3 tampering: evidence for another tenant/job/operation, stale or future, missing provenance, over-claiming not_generated, bad adapter output are all rejected', async () => {
-  const f = await ambiguousWithRef(); const m = await marker(f); const now = new Date(f.clock.t); const base = { provider: 'google-vertex-ai', provider_operation_id: OPN, outcome: 'generated', observed_at: now.toISOString(), provenance: 'veo.fetch_predict_operation' };
+  const f = await acceptedHeld(); const m = await marker(f); const now = new Date(f.clock.t); const base = { provider: 'google-vertex-ai', provider_operation_id: OPN, outcome: 'generated', observed_at: now.toISOString(), provenance: 'veo.fetch_predict_operation' };
   const mkv = (raw, markerOver = {}) => { const v = createEvidenceVerifier({ adapters: { 'google-vertex-ai-veo': async () => raw }, resolveProviderKey: async () => 'google-vertex-ai-veo', now: () => now }); return () => v({ tenantId: 'tenant_a', jobId: JOB_ID, generationId: m.generation_id, marker: { ...m, ...markerOver } }); };
   await assert.doesNotReject(mkv(base)());
   const bad = { tenant_id: { ...base, tenant_id: 'tenant_b' }, job_id: { ...base, job_id: 'other' }, op: { ...base, provider_operation_id: 'x' }, stale: { ...base, observed_at: new Date(now - 2 * 86400000).toISOString() }, future: { ...base, observed_at: new Date(+now + 3600000).toISOString() }, noProv: { ...base, provenance: '' }, notGen: { ...base, outcome: 'not_generated' }, unknown: { ...base, outcome: 'unknown' }, provider: { ...base, provider: 'openai' }, nul: null, str: 'generated' };
@@ -76,15 +75,14 @@ test('C3 tampering: evidence for another tenant/job/operation, stale or future, 
   assert.throws(() => createEvidenceVerifier({ adapters: { 'made-up': async () => ({}) }, resolveProviderKey: async () => 'x' }), /EVIDENCE_ADAPTER_INVALID/); assert.throws(() => createEvidenceVerifier({ adapters: {}, resolveProviderKey: async () => 'x' }), /ADAPTERS_REQUIRED/);
 });
 test('C3 bounded tenant scan: limited, per-job isolation, restart finishes interrupted claims, audit recorded, no cross-tenant job', async () => {
-  const f = await ambiguousWithRef(); const audit = []; const rc = () => new GenerationReconciler({ ledger: f.ledger, orchestrator: f.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(poller('completed')), now: () => new Date(f.clock.t) });
-  const wrong = await reconcileTenantBatch({ reconciler: rc(), jobLoader: async () => job({ tenant_id: 'tenant_b' }), tenantId: 'tenant_a', audit: (e) => audit.push(e) }); assert.equal(wrong.results[0].code, 'JOB_UNAVAILABLE'); assert.deepEqual(f.types(), ['reservation']);
+  const f = await acceptedHeld(); const audit = []; const rc = () => new GenerationReconciler({ ledger: f.ledger, orchestrator: f.worker(), minAgeMs: 60000, evidenceVerifier: verifierFor2(poller('completed')), now: () => new Date(f.clock.t) });
+  const wrong = await reconcileTenantBatch({ reconciler: rc(), jobLoader: async () => job({ tenant_id: 'tenant_b' }), tenantId: 'tenant_a', acceptedJobIds: [JOB_ID], audit: (e) => audit.push(e) }); assert.equal(wrong.results[0].code, 'JOB_UNAVAILABLE'); assert.deepEqual(f.types(), ['reservation']);
   // crash after claim, before settlement: a fresh scan completes it exactly once
   const crashing = { ...f.worker(), settleSuccessfulExecution: async () => { throw new Error('crash'); }, releaseFailedExecution: async () => {} };
   const rc1 = new GenerationReconciler({ ledger: f.ledger, orchestrator: crashing, minAgeMs: 60000, evidenceVerifier: verifierFor2(poller('completed')), now: () => new Date(f.clock.t) });
-  const first = await reconcileTenantBatch({ reconciler: rc1, jobLoader: async () => job(), tenantId: 'tenant_a', audit: (e) => audit.push(e) }); assert.equal(first.unresolved, 1); assert.equal((await marker(f)).state, 'resolving_generated'); assert.deepEqual(f.types(), ['reservation']);
-  f.clock.t += 61000; // a later scan after restart
-  const second = await reconcileTenantBatch({ reconciler: rc(), jobLoader: async () => job(), tenantId: 'tenant_a', audit: (e) => audit.push(e) }); assert.equal(second.resolved, 1); assert.deepEqual(f.types(), ['debit', 'reservation']);
-  const third = await reconcileTenantBatch({ reconciler: rc(), jobLoader: async () => job(), tenantId: 'tenant_a' }); assert.equal(third.scanned, 0); assert.ok(audit.length >= 3);
+  const first = await reconcileTenantBatch({ reconciler: rc1, jobLoader: async () => job(), tenantId: 'tenant_a', acceptedJobIds: [JOB_ID], audit: (e) => audit.push(e) }); assert.equal(first.unresolved, 1); assert.equal((await marker(f)).state, 'accepted'); assert.deepEqual(f.types(), ['reservation']);
+  const second = await reconcileTenantBatch({ reconciler: rc(), jobLoader: async () => job(), tenantId: 'tenant_a', acceptedJobIds: [JOB_ID], audit: (e) => audit.push(e) }); assert.equal(second.resolved, 1); assert.deepEqual(f.types(), ['debit', 'reservation']);
+  const third = await reconcileTenantBatch({ reconciler: rc(), jobLoader: async () => job(), tenantId: 'tenant_a' }); assert.equal(third.scanned, 0); assert.equal((await marker(f)).state, 'resolved_generated'); assert.ok(audit.length >= 3);
   await assert.rejects(reconcileTenantBatch({ reconciler: rc(), jobLoader: async () => job(), tenantId: '' }), (e) => e.code === 'RECONCILE_TENANT_REQUIRED');
 });
 test('C3 composition is closed by default; enabled-but-incomplete or misconfigured throws; nothing is auto-mounted', async () => {

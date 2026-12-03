@@ -86,5 +86,24 @@ class GenerationReconciler {
     if (!done) { const now = await this.ledger.get(key); if (now && now.state === OUTCOMES[proof.outcome]) return { job_id: job.job_id, state: now.state }; throw new ReconciliationError('RECONCILE_CONFLICT'); }
     return { job_id: job.job_id, state: done.state };
   }
+  // BG-ACC-04 C3: bounded resolution path for an ACCEPTED marker (the provider accepted; the output/settlement was never confirmed). Operator-targeted by job (never part of the pending scan).
+  // Only provider-verified "generated" is possible: settle (idempotent debit) then accepted -> resolved_generated (a transition the marker state machine already allows). "not_generated" is refused:
+  // an accepted operation is never released by this path. A crash between settlement and the transition is finished by the same proof (the debit key is idempotent).
+  async resolveAccepted({ job }) {
+    this.assertJob(job);
+    if (!this.evidenceVerifier) throw new ReconciliationError('RECONCILE_UNAVAILABLE');
+    const key = { tenantId: job.tenant_id, jobId: job.job_id };
+    const marker = await this.ledger.get(key);
+    if (!marker) throw new ReconciliationError('RECONCILE_NO_MARKER');
+    if (marker.state === 'resolved_generated') return { job_id: job.job_id, state: marker.state };
+    if (marker.state !== 'accepted') throw new ReconciliationError('RECONCILE_NOT_ACCEPTED');
+    if (this.now().getTime() - Date.parse(marker.updated_at) < this.minAgeMs) throw new ReconciliationError('RECONCILE_TOO_EARLY');
+    const proof = await this.verify(job, marker);
+    if (proof.outcome !== 'generated') throw new ReconciliationError('RECONCILE_EVIDENCE_UNVERIFIED');
+    try { await this.orchestrator.settleSuccessfulExecution({ job }); } catch (error) { throw error instanceof GenerationBillingAuthorityError ? error : new GenerationBillingUnavailableError(); }
+    const done = await this.ledger.transition({ ...key, from: ['accepted'], to: 'resolved_generated', evidenceRef: proof.evidenceRef });
+    if (!done) { const now = await this.ledger.get(key); if (now && now.state === 'resolved_generated') return { job_id: job.job_id, state: now.state }; throw new ReconciliationError('RECONCILE_CONFLICT'); }
+    return { job_id: job.job_id, state: done.state };
+  }
 }
 module.exports = { GenerationReconciler, ReconciliationError, MAX_BATCH, MIN_AGE_FLOOR_MS };
