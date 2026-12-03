@@ -27,7 +27,7 @@ const DESTRUCTIVE = /\b(drop\s+table|truncate|delete\s+from|drop\s+column|drop\s
   if (version < 170000 && !allowOlder) { await admin.end(); fail(3, `refusing: PostgreSQL 17 is required for a rehearsal (server_version_num ${version}); use --allow-older only for a local dry run`); }
   const db = "rehearsal_" + randomUUID().replaceAll("-", ""); await admin.query(`create database ${db}`);
   target.pathname = "/" + db; const pool = new Pool({ connectionString: target.toString(), max: 2 });
-  const report = { ok: false, postgres_version_num: version, pg17_rehearsal: version >= 170000, migrations: files.length, new_migrations: NEW, checks: {} };
+  const report = { ok: false, postgres_version_num: version, postgres_version: (await admin.query("select version() v")).rows[0].v, pg17_rehearsal: version >= 170000, migrations: files.length, first_migration: files[0], last_migration: files[files.length - 1], migration_chain_sha256: require("node:crypto").createHash("sha256").update(files.map((f) => f + ":" + require("node:crypto").createHash("sha256").update(fs.readFileSync(path.join(dir, f))).digest("hex")).join("\n")).digest("hex"), new_migrations: NEW, checks: {} };
   try {
     await pool.query("do $$ begin if not exists(select 1 from pg_roles where rolname='anon')then create role anon nologin;end if;if not exists(select 1 from pg_roles where rolname='authenticated')then create role authenticated nologin;end if;if not exists(select 1 from pg_roles where rolname='service_role')then create role service_role nologin;end if;end $$");
     await pool.query("create schema auth;create table auth.users(id uuid primary key);create function auth.uid() returns uuid language sql stable set search_path='' as 'select null::uuid'");
@@ -58,7 +58,15 @@ const DESTRUCTIVE = /\b(drop\s+table|truncate|delete\s+from|drop\s+column|drop\s
     // 4. the draft state cannot be a publication, enforced by the database
     const c = (await pool.query("select pg_get_constraintdef(oid) d from pg_constraint where conname='social_draft_not_publication'")).rows[0];
     report.checks.draft_not_publication_constraint = Boolean(c && /operation_kind/.test(c.d));
-    report.ok = report.checks.no_destructive_statements && report.checks.existing_rows_preserved && report.checks.order && report.checks.profile_insert_idempotent && report.checks.credential_tables_rls && report.checks.credential_tables_no_role_grants && report.checks.draft_not_publication_constraint;
+    // 5. lane D (BG-ACC-01-FD): behaviour, tenant-isolation and rollback checks for the acceleration drafts, on their own scratch databases (skipped with --no-draft-checks)
+    report.checks.order_all_files_strictly_ascending = files.every((f, i) => i === 0 || f.split("_")[0] > files[i - 1].split("_")[0]);
+    if (!process.argv.includes("--no-draft-checks")) {
+      const draft = await require("./pg17/draft-checks").runDraftChecks({ url });
+      const { _meta, _seed, ...rest } = draft; report.draft_checks_meta = _meta;
+      report.draft_checks = Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, v.ok ? "pass" : "FAIL " + (v.error || JSON.stringify(v.detail || ""))]));
+      report.checks.draft_checks_all_pass = Object.values(rest).every((v) => v.ok) && Object.keys(rest).length > 0;
+    }
+    report.ok = report.checks.order_all_files_strictly_ascending && (report.checks.draft_checks_all_pass !== false) && report.checks.no_destructive_statements && report.checks.existing_rows_preserved && report.checks.order && report.checks.profile_insert_idempotent && report.checks.credential_tables_rls && report.checks.credential_tables_no_role_grants && report.checks.draft_not_publication_constraint;
   } catch (error) { report.error = String(error.message).slice(0, 300); }
   finally { await pool.end(); await admin.query(`drop database ${db}`).catch(() => {}); await admin.end(); }
   console.log(JSON.stringify(report, null, 1));
