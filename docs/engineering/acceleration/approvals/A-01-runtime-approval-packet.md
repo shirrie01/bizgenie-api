@@ -29,6 +29,7 @@ Unchanged from #281: project `bizgenie-backend`, region `europe-west1`, 1 vCPU /
 - Anything that needs a network, secret, paid provider or customer data is out of scope.
 
 ## 5A. Added verification steps (BG-ACC-01-FD lane D; PREPARED, NOT EXECUTED, no Cloud Run command has been run)
+> BG-ACC-02: these steps are now also prepared as a SEPARATE approval, `A-07-real-host-sandbox-diagnostic-packet.md`, which supersedes this section as an approval request. A-01 can be approved without 5A.
 Both steps run **inside the same two diagnostic job executions** (gen2 and gen1) after the existing probe, self-test and compositor tests. They add no execution, no service, no network, no secret and no data: synthetic names only, output to stdout. The script is `scripts/pg17/diag-sandbox-fs.js` (it must be in the approved build commit; it is read-only with respect to everything except its own `mkdtemp` directory, which it removes).
 
 ### 5A.1 Fingerprint output-directory UID mapping (real bubblewrap mapping, inside the container)
