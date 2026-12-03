@@ -9,7 +9,7 @@ const all = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
 const mine = all.filter((f) => /^20261207\d*_/.test(f));
 
 test('lane A2 migrations are only in the 20261207* range, exactly one, sorting after every earlier migration', () => {
-  assert.equal(mine.length, 1); assert.equal(all[all.length - 1], mine[0]);
+  assert.equal(mine.length, 1); assert.ok(all.slice(all.indexOf(mine[0]) + 1).every((f) => /^202612(0[89]|[1-3]\d)/.test(f)), 'only later lane ranges (20261208+) may sort after the 20261207 draft');
   assert.ok(all.indexOf(mine[0]) > all.findIndex((f) => /add_media_asset_internal_release_path/.test(f)));
 });
 test('DRAFT, additive, no data deletion, registry and tombstones immutable, no media columns, rollback note', () => {
