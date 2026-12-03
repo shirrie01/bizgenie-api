@@ -816,6 +816,8 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     logger,
   });
   }catch(error){await founderVideoSpendPool?.end();throw error;}
+  // Closed unless BIZGENIE_RECONCILIATION_ENABLED=true (needs the ledger and a trusted Veo evidence adapter). Server-internal: no route is mounted for it.
+  const reconciliation = require('./src/generation-billing/composition').createProductionReconciliation({ env, ledger: dispatchLedger, orchestrator: billing.generationBillingOrchestrator, jobRepository: generationJobRepository, videoProvider: media.videoProvider, videoRepository: videoGenerationRepository });
   const stripe = createStripeProductionComposition({
     billingRepository: billing.billingRepository,
     billingService: billing.billingService,
@@ -830,8 +832,6 @@ async function createProductionApp({ env = process.env, logger = console } = {})
   });
   // BG-ACC-02: compose (never enable) the assurance safeguards; no deps are injected, so every unapproved component stays closed. Not passed to createApp.
   const assurance = mountAssurance({ env, logger });
-  // Closed unless BIZGENIE_RECONCILIATION_ENABLED=true (needs the ledger and a trusted Veo evidence adapter). Server-internal: no route is mounted for it.
-  const reconciliation = require('./src/generation-billing/composition').createProductionReconciliation({ env, ledger: dispatchLedger, orchestrator: billing.generationBillingOrchestrator, jobRepository: generationJobRepository, videoProvider: media.videoProvider, videoRepository: videoGenerationRepository });
   return {
     app: createApp({
       dispatchGuard,
