@@ -53,3 +53,9 @@ Exact-head independent (Codex) review of every lane; WEB #100 premium-browser an
 - Local with a disposable PG17 container: full `npm test` 2075 tests, 2066 pass, 0 fail, 9 skipped; journey PASS; 16/16 mutations; PG17.12 rehearsal ok:true with 54 draft checks over 45 migrations through `20261209090000`, chain sha256 `da0e8412e336a4c9be1e919c1365c51ddc97f0cee068bc36f8748822a63e5e09`.
 - Detail and residual risks: `lanes/ACC02.md`. New separate packet: `approvals/A-07-real-host-sandbox-diagnostic-packet.md` (not approved, not executed).
 - Documentation-only commits after the code head carry no CI claim. No Codex verdict exists on any of this.
+
+## BG-ACC-02 final integration preparation
+- Verified code head `f87503890c7832229808731e687b244b0d46894b` (CI 47077122694) and docs head `982babf39ffb20cc1bd789e8dc23071bdcb487d0` are preserved as ancestors. Frozen ACC-01 `7b8892b4…` unchanged.
+- Draft PR [shirrie01/bizgenie-api#307](https://github.com/shirrie01/bizgenie-api/pull/307): head `integration/acc-02`, base `integration/acc-01` (frozen), draft, not merged, not to main.
+- New code head `2cdf2bb3f19f563356d91a096f4868e6613f5af6` (assurance mount `src/assurance/mount.js` + `index.js`, mount tests, packets, design docs): hosted CI run 47078890926 SUCCESS, all 3 jobs incl. PG17. Local `npm test` 1781 tests, 1769 pass, 0 fail, 12 skipped (PG-gated tests skipped locally; they passed against PG17 on the previous head and in hosted CI).
+- Documentation commits after `2cdf2bb3` carry no CI claim. No Codex verdict exists.
