@@ -295,6 +295,7 @@ function createApp({
   socialPublishingService = null,
   learningService = null,
   creativeIntelligenceService = null,
+  dispatchGuard = null,
   growthReadModel = null,
   productIntelligenceService = null,
   strategyWorkflowService = null,
@@ -351,11 +352,13 @@ function createApp({
     generationBillingOrchestrator,
     scriptGenerator,
     branding: resolvedBranding,
+    dispatchGuard,
   });
   const imageGenerationService = new ImageGenerationService({
     repository: imageGenerationRepository,
     provider: imageProvider,
     brandBrainRepository,
+    dispatchGuard,
   });
   const videoGenerationService = new VideoGenerationService({
     repository: videoGenerationRepository,
@@ -363,6 +366,7 @@ function createApp({
     assetStore: videoAssetStore,
     referenceAssetLoader: videoReferenceAssetLoader,
     brandBrainRepository,
+    dispatchGuard,
   });
   const app = express();
   require("./src/staging/runtimeDatabaseEvidence").registerRuntimeDatabaseEvidence(app, {
@@ -744,6 +748,9 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     env,
   });
   await brandBrainRepository.initialize();
+  // BG-ACC-04 C3: ONE durable dispatch ledger (closed unless BIZGENIE_DISPATCH_LEDGER_ENABLED=true) shared by the billing orchestrator and every image/text/video guard.
+  const dispatchLedger = await require('./src/generation-billing/composition').composeDispatchLedger({ env, pool: brandBrainRepository.pool });
+  const dispatchGuard = dispatchLedger ? { ledger: dispatchLedger } : null;
   const authorizationRepository = new PostgresAuthorizationRepository({
     pool: brandBrainRepository.pool,
   });
@@ -788,6 +795,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     pool: brandBrainRepository.pool,
     env,
     logger,
+    dispatchLedger,
   });
   const media = await createMediaProductionComposition({
     pool: brandBrainRepository.pool,
@@ -801,6 +809,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     brandBrainRepository,
     videoGenerationRepository,
     founderVideoSpendPool,
+    dispatchGuard,
     scriptGenerator: generateScriptWithVertex,
     branding: brandingConfig,
     env,
@@ -821,8 +830,11 @@ async function createProductionApp({ env = process.env, logger = console } = {})
   });
   // BG-ACC-02: compose (never enable) the assurance safeguards; no deps are injected, so every unapproved component stays closed. Not passed to createApp.
   const assurance = mountAssurance({ env, logger });
+  // Closed unless BIZGENIE_RECONCILIATION_ENABLED=true (needs the ledger and a trusted Veo evidence adapter). Server-internal: no route is mounted for it.
+  const reconciliation = require('./src/generation-billing/composition').createProductionReconciliation({ env, ledger: dispatchLedger, orchestrator: billing.generationBillingOrchestrator, jobRepository: generationJobRepository, videoProvider: media.videoProvider, videoRepository: videoGenerationRepository });
   return {
     app: createApp({
+      dispatchGuard,
       authorizationRepository,
       brandBrainRepository,
       customerWorkspaceRepository,
@@ -883,6 +895,8 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     paidBetaCaptureRepository: paidBeta.repository,
     paidBetaCaptureService: paidBeta.service,
     paidBeta,
+    dispatchLedger,
+    reconciliation,
   };
 }
 

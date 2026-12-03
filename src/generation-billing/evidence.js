@@ -74,16 +74,18 @@ function createVeoEvidenceAdapter({ provider, loadRecord, now = () => new Date()
 
 // Bounded scan for ONE tenant (never all tenants). jobLoader is server-side: ({tenantId, jobId}) -> frozen job or null. Each job is resolved independently; a failure never stops the batch.
 // Restart-safe: all state lives in the durable ledger claims, so re-running the scan finishes interrupted claims and skips resolved ones.
-async function reconcileTenantBatch({ reconciler, jobLoader, tenantId, limit = 25, audit = () => {} } = {}) {
+async function reconcileTenantBatch({ reconciler, jobLoader, tenantId, limit = 25, acceptedJobIds = [], audit = () => {} } = {}) {
   if (!reconciler || typeof reconciler.listPending !== 'function' || typeof reconciler.resolve !== 'function') throw new TypeError('EVIDENCE_RECONCILER_REQUIRED');
   if (typeof jobLoader !== 'function') throw new TypeError('EVIDENCE_JOB_LOADER_REQUIRED');
   const pending = await reconciler.listPending({ tenantId, limit }); const results = [];
-  for (const marker of pending.slice(0, limit)) {
+  // Accepted markers are never part of the pending scan; the operator names the jobs (bounded by `limit`, tenant-checked by the job loader).
+  const targets = [...pending.slice(0, limit).map((m) => ({ job_id: m.job_id, state: m.state, accepted: false })), ...acceptedJobIds.slice(0, limit).map((id) => ({ job_id: id, state: 'accepted', accepted: true }))];
+  for (const marker of targets) {
     let entry = { job_id: marker.job_id, state: marker.state };
     try {
       const job = await jobLoader({ tenantId, jobId: marker.job_id });
       if (!job || job.tenant_id !== tenantId || job.job_id !== marker.job_id) { entry = { ...entry, result: 'skipped', code: 'JOB_UNAVAILABLE' }; }
-      else { const r = await reconciler.resolve({ job }); entry = { ...entry, result: 'resolved', state: r.state }; }
+      else { const r = marker.accepted ? await reconciler.resolveAccepted({ job }) : await reconciler.resolve({ job }); entry = { ...entry, result: 'resolved', state: r.state }; }
     } catch (error) { entry = { ...entry, result: 'unresolved', code: (error && error.code) || 'ERROR' }; }
     try { audit({ tenant_id: tenantId, ...entry }); } catch (_e) { /* audit never changes the outcome */ }
     results.push(entry);
@@ -101,3 +103,18 @@ function composeReconciliation({ env = process.env, ledger, orchestrator, eviden
 }
 
 module.exports = { PROVIDER_CAPABILITIES, EvidenceError, createEvidenceVerifier, createVeoEvidenceAdapter, reconcileTenantBatch, composeReconciliation, MAX_EVIDENCE_AGE_MS };
+
+// Operator-facing classification of a held reservation: the explicit stop condition and the next manual action. Read-only; never changes state, never infers "not charged".
+function describeHeldReservation({ marker, record = null } = {}) {
+  if (!marker) return { stop: 'NO_MARKER', action: 'Nothing was dispatched through the ledger; a worker may resume. No manual action.' };
+  const s = marker.state;
+  if (s === 'accepted' && !marker.result_ref) return { stop: 'ACCEPTED_MISSING_REFERENCE', action: 'Provider accepted but no valid operation reference was stored (unsupported length or malformed). Not auto-recoverable: escalate with provider console evidence; credits stay held.' };
+  if (s === 'accepted' && record && !record.provider_job_id) return { stop: 'ACCEPTED_RECORD_UNREPAIRED', action: 'Replay the request to run recoverAccepted, or escalate if the provider status check keeps failing.' };
+  if (s === 'accepted' && record && record.status === 'completed') return { stop: 'ACCEPTED_COMPLETED_UNSETTLED', action: 'Output exists; settle through the normal poll/get path (idempotent debit).' };
+  if (s === 'accepted') return { stop: 'ACCEPTED_AWAITING_OUTPUT', action: 'Wait for the poll to complete; if no output arrives, escalate. Never release by elapsed time.' };
+  if (s === 'ambiguous' || s === 'dispatching') return { stop: 'AMBIGUOUS_NEEDS_EVIDENCE', action: 'Provider-verified evidence required (Veo with an operation reference) or manual escalation. Partial text outcomes (strategy returned, draft refused) are in this state.' };
+  if (s === 'resolving_generated' || s === 'resolving_not_generated') return { stop: 'CLAIM_IN_PROGRESS', action: 'Re-run the scan; the same proof finishes the claim. Never reverse a claim.' };
+  if (s === 'rejected' || s === 'resolved_generated' || s === 'resolved_not_generated') return { stop: 'NONE', action: 'Closed.' };
+  return { stop: 'UNKNOWN_STATE', action: 'Escalate; do not act.' };
+}
+module.exports.describeHeldReservation = describeHeldReservation;

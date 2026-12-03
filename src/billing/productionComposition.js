@@ -26,6 +26,7 @@ async function createPostgresBillingProductionComposition({
   env = process.env,
   now = () => new Date(),
   logger = console,
+  dispatchLedger = null,
 } = {}) {
   const activation = env.BILLING_DURABLE_ENABLED;
   if (activation === undefined || activation === "" || activation === "false") {
@@ -66,6 +67,7 @@ async function createPostgresBillingProductionComposition({
     billingService,
     qualifiesForRefund: qualifiesForBoundedPostDebitRefund,
     logger,
+    ...(dispatchLedger ? { dispatchLedger } : {}),
   });
   return Object.freeze({
     enabled: true,

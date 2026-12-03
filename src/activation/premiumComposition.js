@@ -29,7 +29,7 @@ async function createPremiumComposition({
   toolchainCheck = require("../media/toolchainSelfTest").runToolchainSelfTest, // test seam only; not reachable from the environment
   mediaInspector = null, connectors = null, workflowStageHandlerFactory = null,
   socialKeyProvider = null, socialFetch = undefined,
-  founderVideoSpendPool = null,
+  founderVideoSpendPool = null, dispatchGuard = null,
   providerSpend = null, providerSpendOperations = null, // Server-owned only; never loaded from customer input or enabled by a daily budget.
 } = {}) {
   const founderConfig=require('../provider-spend/founderVideoConfig').apiVideoConfig(env);
@@ -95,8 +95,8 @@ async function createPremiumComposition({
       const { ImageGenerationService, InMemoryImageGenerationRepository } = require("../image-generation");
       const { VideoGenerationService } = require("../video-generation");
       // The same services createApp builds, over the same repositories, so a job executed by the worker and one inspected through a route agree.
-      const imageService = media.imageEnabled ? new ImageGenerationService({ repository: new InMemoryImageGenerationRepository(), provider: media.imageProvider, brandBrainRepository }) : null;
-      const videoService = media.videoEnabled ? new VideoGenerationService({ repository: videoGenerationRepository, provider: media.videoProvider, assetStore: media.videoAssetStore, referenceAssetLoader: media.videoReferenceAssetLoader, brandBrainRepository, now }) : null;
+      const imageService = media.imageEnabled ? new ImageGenerationService({ repository: new InMemoryImageGenerationRepository(), provider: media.imageProvider, brandBrainRepository, dispatchGuard }) : null;
+      const videoService = media.videoEnabled ? new VideoGenerationService({ repository: videoGenerationRepository, provider: media.videoProvider, assetStore: media.videoAssetStore, referenceAssetLoader: media.videoReferenceAssetLoader, brandBrainRepository, dispatchGuard, now }) : null;
       need(!media.videoEnabled || videoGenerationRepository, "VIDEO_GENERATION_ENABLED needs the video generation repository");
       creative = new ExistingCreativeServicesAdapter({ jobs, mediaAssets: media.mediaAssetRepository, imageService, videoService, executionPolicy: generationExecutionPolicy });
     }
