@@ -104,7 +104,7 @@ function assertSharedDispatchLedger({ orchestrator, guard, path = 'generation' }
 function createDispatchScope({ guard = null, job, generationId = null } = {}) {
   const ledger = guard && guard.ledger;
   const gid = generationId || (job && job.job_id) || null;
-  let began = false; let closed = false;
+  let began = false; let closed = false; let succeeded = 0; // succeeded: earlier provider calls of this job that returned (potentially billable)
   const mark = () => dispatchMark(job);
   return {
     async run(call) {
@@ -117,8 +117,9 @@ function createDispatchScope({ guard = null, job, generationId = null } = {}) {
         if (!begun.created) throw new GenerationReconciliationRequiredError({ jobId: job.job_id, generationId: (begun.row && begun.row.generation_id) || gid });
         began = true;
       }
-      try { return await call(); } catch (error) {
-        if (classifyProviderOutcome(error) === 'definitive') { if (ledger && began && !closed) { closed = true; await ledger.transition({ ...mark(), from: ['dispatching'], to: 'rejected' }).catch(() => {}); } throw error; }
+      try { const value = await call(); succeeded++; return value; } catch (error) {
+        // Stage-aware: a definitive refusal only releases when NO earlier call of this job returned. A refusal after a successful earlier stage leaves the job ambiguous (reservation held).
+        if (classifyProviderOutcome(error) === 'definitive' && succeeded === 0) { if (ledger && began && !closed) { closed = true; await ledger.transition({ ...mark(), from: ['dispatching'], to: 'rejected' }).catch(() => {}); } throw error; }
         if (ledger && began && !closed) { closed = true; await ledger.transition({ ...mark(), from: ['dispatching'], to: 'ambiguous' }).catch(() => {}); }
         const e = new GenerationReconciliationRequiredError({ jobId: job && job.job_id, generationId: gid }); e.cause = error; throw e;
       }

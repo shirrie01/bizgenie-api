@@ -10,6 +10,7 @@ const { createImageGenerationRouter } = require("../src/image-generation/router"
 const { CampaignVariantGenerationService } = require("../src/campaigns/generation");
 const { SpendError } = require("../src/provider-spend");
 const { compileBrandContext } = require("../src/brand-brain");
+const { deriveAllowableEvidenceAnchors } = require("../src/campaigns/generation");
 const NOW = "2026-08-23T08:00:00.000Z"; const AUTH = "11111111-1111-4111-8111-111111111111";
 
 const objective = "Introduce the new seasonal drink to people choosing a low-sugar option";
@@ -187,7 +188,9 @@ test("C2 text scope: one marker covers both provider calls; classification appli
   const g = await billing(); const s2 = createDispatchScope({ guard: { ledger: g.ledger }, job: job() }); await s2.run(async () => 1);
   await assert.rejects(s2.run(async () => { throw new Error("timeout on second call"); }), code("GENERATION_RECONCILIATION_REQUIRED")); await s2.finish(); assert.equal((await marker(g)).state, "ambiguous");
   const h = await billing(); const s3 = createDispatchScope({ guard: { ledger: h.ledger }, job: job() }); await s3.run(async () => 1);
-  await assert.rejects(s3.run(async () => { throw new SpendError("PROVIDER_ADMISSION_UNAVAILABLE"); }), code("PROVIDER_ADMISSION_UNAVAILABLE")); await s3.finish(); assert.equal((await marker(h)).state, "rejected");
+  await assert.rejects(s3.run(async () => { throw new SpendError("PROVIDER_ADMISSION_UNAVAILABLE"); }), code("GENERATION_RECONCILIATION_REQUIRED")); await s3.finish(); assert.equal((await marker(h)).state, "ambiguous", "refusal AFTER a returned stage is never a whole-job rejection");
+  const i = await billing(); const s4 = createDispatchScope({ guard: { ledger: i.ledger }, job: job() });
+  await assert.rejects(s4.run(async () => { throw new SpendError("PROVIDER_ADMISSION_UNAVAILABLE"); }), code("PROVIDER_ADMISSION_UNAVAILABLE")); await s4.finish(); assert.equal((await marker(i)).state, "rejected", "refusal before the first submission stays definitive");
 });
 function textHarness(f, scriptGenerator, { guard = { ledger: f.ledger } } = {}) {
   const calls = { n: 0 };
@@ -219,4 +222,33 @@ test("C2 text: restart after reserve with no marker resumes once; a partial text
   const f = await billing("tenant_fonzo","project_fonzo"); const w0 = f.worker(); await w0.reserve(w0.stateFor(job({ tenant_id: "tenant_fonzo", project_id: "project_fonzo", execution_class: "text.standard" })));
   const h = textHarness(f, async () => ({ text: "unusable", metadata: {} })); await assert.rejects(h.run()); assert.equal(h.calls.n, 1);
   const g = await billing("tenant_fonzo","project_fonzo"); assert.throws(() => textHarness(g, async () => ({}), { guard: null }) && new CampaignVariantGenerationService({ repository: {}, brandBrainRepository: {}, generationJobService: {}, generationBillingOrchestrator: g.worker(), dispatchGuard: null, scriptGenerator: async () => ({}), branding: {} }), /DISPATCH_LEDGER_MISMATCH/);
+});
+
+// ---------- BG-ACC-04 text partial dispatch (stage-aware accounting) ----------
+const DRAFT = ["Hook: Make the weekday lunch decision the story.", "Concept: Use an evidence-backed comparison relevant to the audience.", "Script: Introduce the approved product truth and connect it directly to the campaign objective.", "CTA: Explore the range.", "Caption: A concise evidence-backed campaign caption.", "Hashtags: #Campaign #Brand", "Filming instructions: Use a native platform execution grounded in the selected strategy."].join("\n");
+function strategyMeta() {
+  const context = compileBrandContext(approvedBrain(), { generationContext: { platform: "instagram", mediaType: "text" } }); const anchors = deriveAllowableEvidenceAnchors(objective, context);
+  const idFor = (x) => anchors.find((a) => a.exact_text === x)?.id || "EA001"; const ids = ["EA001", idFor("Botanical flavour with a crisp finish"), idFor("Find a refreshing option for weekday lunches")];
+  const c = [{ angle: "Audience-led low-sugar weekday choice", evidence_anchors: [ids[0]], specificity: "Uses supplied evidence", platform_execution: "Native short-form comparison" }, { angle: "Evidence-specific sensory contrast", evidence_anchors: [ids[1]], specificity: "Uses supplied evidence", platform_execution: "Reels sensory sequence" }, { angle: "Customer-context decision story", evidence_anchors: [ids[2]], specificity: "Uses supplied evidence", platform_execution: "Contextual Reels story" }];
+  return { selected_strategy: c[0], strategy_candidates: c, selection_evidence: { selected_candidate_index: 0, criteria: ["audience_relevance", "differentiator", "platform_fit"], rationale: "Selected for the strongest supported audience and platform connection." } };
+}
+const twoCall = (second) => { let n = 0; return async () => { n++; if (n === 1) return { text: DRAFT, metadata: strategyMeta() }; return second(); }; };
+test("C2 text partial dispatch: strategy returns, draft refused before submission -> job ambiguous, reservation held, no release, no redispatch across restarts", async () => {
+  for (const refusal of [() => new SpendError("PROVIDER_ADMISSION_UNAVAILABLE"), () => new SpendError("PROVIDER_COST_ESTIMATE_UNAPPROVED"), () => new SpendError("PROVIDER_EXECUTION_AUTHORITY_STALE")]) {
+    const f = await billing("tenant_fonzo", "project_fonzo"); const h = textHarness(f, twoCall(async () => { throw refusal(); }));
+    await assert.rejects(h.run(), (e) => e.code === "GENERATION_RECONCILIATION_REQUIRED" && e.generation_id === JOB);
+    assert.equal(h.calls.n, 2); assert.deepEqual(f.types(), ["reservation"], "earlier billable stage: nothing released"); assert.equal((await marker(f)).state, "ambiguous"); assert.equal((await marker(f)).tenant_id, "tenant_fonzo");
+    for (let i = 0; i < 3; i++) await assert.rejects(h.run(), code("GENERATION_RECONCILIATION_REQUIRED")); // retry and fresh orchestrator each time
+    assert.equal(h.calls.n, 2, "no provider call after restart"); assert.deepEqual(f.types(), ["reservation"]);
+  }
+});
+test("C2 text partial dispatch: ambiguous second stage also holds; a refusal before the FIRST submission still releases safely", async () => {
+  const f = await billing("tenant_fonzo", "project_fonzo"); const h = textHarness(f, twoCall(async () => { throw new Error("deadline exceeded"); }));
+  await assert.rejects(h.run(), code("GENERATION_RECONCILIATION_REQUIRED")); assert.deepEqual(f.types(), ["reservation"]); assert.equal((await marker(f)).state, "ambiguous");
+  const g = await billing("tenant_fonzo", "project_fonzo"); const k = textHarness(g, async () => { throw new SpendError("PROVIDER_ADMISSION_UNAVAILABLE"); });
+  await assert.rejects(k.run()); assert.equal(k.calls.n, 1); assert.deepEqual(g.types(), ["reservation", "reservation_release"]); assert.equal((await marker(g)).state, "rejected");
+});
+test("C2 text partial dispatch: evidence stays bound to the original tenant and job (no other tenant sees or reuses the marker)", async () => {
+  const f = await billing("tenant_fonzo", "project_fonzo"); const h = textHarness(f, twoCall(async () => { throw new SpendError("PROVIDER_ADMISSION_UNAVAILABLE"); }));
+  await assert.rejects(h.run()); assert.equal(await f.ledger.get({ tenantId: "tenant_other", jobId: JOB }), null); assert.equal((await f.ledger.get({ tenantId: "tenant_fonzo", jobId: JOB })).job_id, JOB);
 });
