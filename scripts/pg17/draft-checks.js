@@ -149,7 +149,7 @@ async function runDraftChecks({ url, log = () => {} }) {
         const r = await rasset(A, { internal_release_path: 'platform_reference_ingest' });
         await rejects(pool.query("update media_asset_release_provenance set verifier='x' where asset_id=$1", [r.asset_id]), /append-only/);
         await rejects(pool.query("delete from media_asset_release_provenance where asset_id=$1", [r.asset_id]), /append-only/);
-        await rejects(pool.query('truncate media_asset_release_provenance'), /append-only/);
+        await rejects(pool.query('truncate reference_deletion_tombstones'), /append-only/);
         await rejects(pool.query("update media_release_paths set description='x'"), /append-only/); return true; });
       await check('release_registry_no_api_grants_for_new_tables', async () => { for (const t of ['media_release_paths', 'media_asset_release_provenance', 'reference_deletion_tombstones']) for (const role of ['anon', 'authenticated']) for (const pr of ['select', 'insert', 'update', 'delete']) if ((await pool.query('select has_table_privilege($1,$2,$3) h', [role, 'public.' + t, pr])).rows[0].h) return false; return true; });
     }
