@@ -41,9 +41,10 @@ const patterned = (b) => { const n = b.length; for (let p = 1; p <= n / 2; p++) 
 // A hex string (64+ hex chars, the documented way to hand over 32 random bytes) is decoded to its bytes first, so the policy judges the real key bytes (hex text alone has only 16 distinct symbols). Every signer and verifier goes through this one normaliser.
 const normalizeEvidenceKey = (k) => { const b = typeof k === 'string' ? (/^(?:[0-9a-fA-F]{2}){32,512}$/.test(k) ? Buffer.from(k, 'hex') : Buffer.from(k, 'utf8')) : Buffer.isBuffer(k) ? k : null; return b && b.length >= 32 && b.length <= 1024 && new Set(b).size >= 16 && !patterned(b) ? Buffer.from(b) : null; };
 const validEvidenceKey = (k) => normalizeEvidenceKey(k) !== null;
+// FD-09: `issued_at` and `expires_at` are INSIDE the HMAC payload (iat/exp), so they cannot be extended or moved after signing; the binding carries tenant/project/brand/campaign/item/variant/revision.
 // INFO-3: `binding` (tenant/project/scope + revision, see scopeBinding) is inside the HMAC, so evidence signed for one scope or revision does not verify in another. Direct callers may omit it (bd:null); the service always supplies it.
 const scopeBinding = (scope, revisionId) => ({ t: scope && scope.tenant_id, p: scope && scope.project_id, b: scope && scope.brand_id, ca: scope && scope.campaign_id, ci: scope && scope.content_item_id, v: scope && scope.variant_id, r: revisionId });
-function evidenceDigest(c, e, fp, key, binding = null) { const k = normalizeEvidenceKey(key); if (!k) throw new TypeError('EVIDENCE_KEY_REQUIRED'); return createHmac('sha256', k).update('bg-quality-evidence.v1\n').update(canonical({ c, v: e.verdict, s: e.score ?? null, e: e.evaluator, b: e.basis_ref, fp, bd: binding })).digest('hex'); }
+function evidenceDigest(c, e, fp, key, binding = null) { const k = normalizeEvidenceKey(key); if (!k) throw new TypeError('EVIDENCE_KEY_REQUIRED'); return createHmac('sha256', k).update('bg-quality-evidence.v1\n').update(canonical({ c, v: e.verdict, s: e.score ?? null, e: e.evaluator, b: e.basis_ref, fp, bd: binding, iat: e.issued_at ?? null, exp: e.expires_at ?? null })).digest('hex'); }
 // MINOR-1: evidence is copied ONCE into a deep-frozen plain-data snapshot (synchronous, own data properties only). Accessors, proxies, non-plain prototypes, arrays, symbol/odd keys and non-primitive leaves are refused (returns null).
 // Digest verification, the eligibility decision and storage all read this SAME frozen snapshot; the caller's object is never read again.
 const SNAP_KEYS = /^[A-Za-z0-9_]{1,40}$/;
@@ -60,12 +61,28 @@ function snapshotEvidence(evidence) {
     return Object.freeze(out);
   } catch { return null; }
 }
+// FD-09 mandatory evidence expiry. Durations are NOT approved: the maximum lifetime is configuration (QUALITY_EVIDENCE_TTL_SECONDS via policyConfig) bounded by these engineering guardrails, with NO default.
+const TTL_MIN_SECONDS = 60, TTL_MAX_SECONDS = 7 * 24 * 3600;
+const validTtl = (v) => Number.isSafeInteger(v) && v >= TTL_MIN_SECONDS && v <= TTL_MAX_SECONDS;
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+// Strict UTC instant (round-trips through Date, so 2026-02-31 and 24:00:00 are refused); returns epoch ms or null.
+const instant = (v) => { if (typeof v !== 'string' || !INSTANT.test(v)) return null; const d = new Date(v); const t = d.getTime(); if (!Number.isFinite(t)) return null; const norm = (x) => x.replace(/\.000Z$/, 'Z'); return norm(d.toISOString()) === norm(v) ? t : null; };
+const validExpiryConfig = (x) => !!x && typeof x === 'object' && x.now instanceof Date && Number.isFinite(x.now.getTime()) && validTtl(x.maxTtlSeconds);
+// Returns null when the evidence validity window is acceptable at expiry.now, else a reason code. Valid only while issued_at <= now < expires_at (the exact expires_at instant is already expired).
+function validityProblem(e, expiry) {
+  if (e.issued_at === undefined || e.issued_at === null || e.expires_at === undefined || e.expires_at === null) return 'EVIDENCE_VALIDITY_MISSING';
+  const iat = instant(e.issued_at), exp = instant(e.expires_at); if (iat === null || exp === null || exp <= iat) return 'EVIDENCE_VALIDITY_INVALID';
+  if (exp - iat > expiry.maxTtlSeconds * 1000) return 'EVIDENCE_TTL_EXCEEDED';
+  const now = expiry.now.getTime(); if (iat > now) return 'EVIDENCE_NOT_YET_VALID'; if (now >= exp) return 'EVIDENCE_EXPIRED'; return null;
+}
+const bindingComplete = (b) => !!b && typeof b === 'object' && ['t', 'p', 'b', 'ca', 'ci', 'v', 'r'].every((k) => typeof b[k] === 'string' && b[k].length > 0);
 const digestMatches = (given, expected) => typeof given === 'string' && hex(given) && timingSafeEqual(Buffer.from(given, 'utf8'), Buffer.from(expected, 'utf8'));
 function ineligible(reason, extra = {}) { return { eligible: false, requires_customer_review: true, hard_fails: [], unverified: [], passed: [], attested: [], reasons: [reason], aggregate_informational_only: null, subject_fingerprint: null, policy_version: null, record_sha256: null, ...extra }; }
 function evaluate(input) {
   try {
-    const { subject, evidence: rawEvidence, policy, trusted, requireEvaluatorIdentity, evidenceKey, binding = null } = input && typeof input === 'object' ? input : {};
-    const fp = subjectFingerprint(subject); const evidence = snapshotEvidence(rawEvidence); if (!evidence) return ineligible('EVIDENCE_INVALID', { subject_fingerprint: fp }); if (!validEvidenceKey(evidenceKey)) return ineligible('EVIDENCE_KEY_MISSING', { subject_fingerprint: fp }); const problems = validatePolicy(policy); if (problems.length) return ineligible('POLICY_INVALID', { subject_fingerprint: fp, policy_problems: problems });
+    const { subject, evidence: rawEvidence, policy, trusted, requireEvaluatorIdentity, evidenceKey, binding = null, roster, expiry } = input && typeof input === 'object' ? input : {};
+    const fp = subjectFingerprint(subject); const evidence = snapshotEvidence(rawEvidence); if (!evidence) return ineligible('EVIDENCE_INVALID', { subject_fingerprint: fp }); if (!validEvidenceKey(evidenceKey)) return ineligible('EVIDENCE_KEY_MISSING', { subject_fingerprint: fp }); if (!validExpiryConfig(expiry)) return ineligible('EVIDENCE_EXPIRY_UNCONFIGURED', { subject_fingerprint: fp }); if (!roster || typeof roster.trusts !== 'function') return ineligible('EVALUATOR_ROSTER_MISSING', { subject_fingerprint: fp }); if (!bindingComplete(binding)) return ineligible('EVIDENCE_BINDING_REQUIRED', { subject_fingerprint: fp });
+    const problems = validatePolicy(policy); if (problems.length) return ineligible('POLICY_INVALID', { subject_fingerprint: fp, policy_problems: problems });
     if (!exact(trusted, ['version', 'policy_sha256']) || String(trusted.version) !== String(policy.version) || trusted.policy_sha256 !== policyDigest(policy)) return ineligible('POLICY_NOT_TRUSTED', { subject_fingerprint: fp });
     const reasons = [], hardFails = [], unverified = [], passed = [], attested = [];
     for (const c of CRITERIA) { const pol = policy.criteria[c]; const e = evidence && evidence[c]; const bad = (r) => { (CORE.includes(c) ? hardFails : unverified).push(c); reasons.push(`${r}:${c}`); };
@@ -73,6 +90,8 @@ function evaluate(input) {
       if (e.subject_fingerprint !== fp) { bad('STALE_OR_MISBOUND_EVIDENCE'); continue; }
       const kind = evaluatorKind(e.evaluator); if (!EVALUATORS.includes(kind) || !pol.allowed_evaluators.includes(kind) || !id(e.basis_ref) || (typeof e.evaluator !== 'string' && !validEvaluatorIdentity(e.evaluator)) || (requireEvaluatorIdentity === true && typeof e.evaluator === 'string')) { bad('EVALUATOR_NOT_ALLOWED'); continue; }
       if (typeof e.verdict !== 'string' || e.verdict.length > 32) { unverified.push(c); reasons.push(`VERDICT_INVALID:${c}`); continue; }
+      { const vp = validityProblem(e, expiry); if (vp) { bad(vp); continue; } }
+      { let t; try { t = roster.trusts(e.evaluator, c, { now: expiry.now, issuedAt: new Date(instant(e.issued_at)) }); } catch { t = null; } if (!t || t.ok !== true) { bad('EVALUATOR_UNTRUSTED'); continue; } }
       if (!digestMatches(e.evidence_digest, evidenceDigest(c, e, fp, evidenceKey, binding))) { bad('EVIDENCE_INTEGRITY'); continue; } attested.push(c);
       if (e.verdict === 'fail') { (CORE.includes(c) ? hardFails : unverified).push(c); reasons.push(`CRITERION_FAILED:${c}`); continue; }
       if (e.verdict === 'not_applicable') { if (CORE.includes(c) || kind !== 'human') { bad('NOT_APPLICABLE_REFUSED'); continue; } passed.push(c); continue; }
@@ -91,4 +110,4 @@ function authoriseRegeneration({ customer_consent_ref, credits_available, credit
   if (!id(idempotency_key) || !Array.isArray(used_idempotency_keys) || used_idempotency_keys.includes(idempotency_key)) r.push('IDEMPOTENCY_KEY_REQUIRED_AND_NEW'); if (!(pos(max_attempts) && max_attempts <= REGENERATION_ATTEMPT_CEILING && non(attempts_so_far) && attempts_so_far < max_attempts)) r.push('ATTEMPT_LIMIT_REACHED');
   return { allowed: r.length === 0, reasons: r };
 }
-module.exports = { normalizeEvidenceKey, canonical, sha, evaluatorKind, validEvaluatorIdentity, KINDS, CRITERIA, CORE, EVALUATORS, CEILING, MAX_SCORE, REGENERATION_ATTEMPT_CEILING, subjectFingerprint, policyTemplate, validatePolicy, policyDigest, evidenceDigest, scopeBinding, snapshotEvidence, validEvidenceKey, evaluate, isPublicationEligible, authoriseRegeneration };
+module.exports = { TTL_MIN_SECONDS, TTL_MAX_SECONDS, validTtl, instant, validityProblem, normalizeEvidenceKey, canonical, sha, evaluatorKind, validEvaluatorIdentity, KINDS, CRITERIA, CORE, EVALUATORS, CEILING, MAX_SCORE, REGENERATION_ATTEMPT_CEILING, subjectFingerprint, policyTemplate, validatePolicy, policyDigest, evidenceDigest, scopeBinding, snapshotEvidence, validEvidenceKey, evaluate, isPublicationEligible, authoriseRegeneration };

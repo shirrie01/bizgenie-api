@@ -17,7 +17,7 @@ const LIMITS = Object.freeze({ inputBytes: 5 * MiB, outputBytes: 16 * MiB, maxSe
 const TARGET = Object.freeze({ lufs: -16, truePeak: -1.5, lra: 11 });
 const t3 = (v) => v.toFixed(3);
 const num = (v, lo, hi, code, d) => { const x = v === undefined ? d : v; if (typeof x !== 'number' || !Number.isFinite(x) || x < lo || x > hi) fail(code); return x; };
-const KEYS = ['narration', 'music', 'sfx', 'duration_seconds', 'music_gain_db', 'sfx_gain_db', 'duck'];
+const KEYS = ['narration', 'music', 'sfx', 'duration_seconds', 'music_gain_db', 'sfx_gain_db', 'duck', 'usage'];
 
 // async since D-2: every stem's licence is resolved by the injected server-side resolver and bound to the SHA-256 of the exact bytes that will be mixed (review M-D1).
 async function validateMix(rawReq, licenceOptions) {
@@ -25,17 +25,21 @@ async function validateMix(rawReq, licenceOptions) {
   const req = rawReq && typeof rawReq === 'object' ? snapshotInput(rawReq, () => fail('AUDIO_MIX_INVALID')) : rawReq;
   if (!req || typeof req !== 'object' || Array.isArray(req) || Object.keys(req).some((k) => !KEYS.includes(k))) fail('AUDIO_MIX_INVALID');
   const duration = num(req.duration_seconds, LIMITS.minSeconds, LIMITS.maxSeconds, 'AUDIO_MIX_INVALID'); if (req.duration_seconds === undefined) fail('AUDIO_MIX_INVALID');
-  const stems = [];
+  // FD-07: the caller must state the intended usage explicitly (commercial, territory, media type, attribution). Mixing and loudness-normalising are derivative operations, so the mixer adds derivative and mix itself;
+  // every stem's RESOLVED licence must permit all of it or the whole mix is refused before any process starts.
+  const u = req.usage; if (u === undefined) fail('AUDIO_USAGE_REQUEST_REQUIRED', 422); if (!u || typeof u !== 'object' || Array.isArray(u) || Object.keys(u).some((k) => !['commercial', 'territory', 'media_type', 'attribution'].includes(k))) fail('AUDIO_USAGE_REQUEST_INVALID', 422);
+  const usage = { ...u, derivative: true, mix: true };
+  const stems = []; const attributions = [];
   const take = async (kind, item, extra = {}) => {
     if (!item || typeof item !== 'object' || Object.keys(item).some((k) => !['audio', 'licence', 'start_seconds'].includes(k))) fail('AUDIO_MIX_INVALID');
     const k = audioKind(item.audio); if (!k || item.audio.length > LIMITS.inputBytes) fail('AUDIO_MIX_INPUT_INVALID');
-    let bound; try { bound = await resolveAssetLicence({ kind, audio: item.audio, licence: item.licence }, licenceOptions); } catch (e) { if (e instanceof AudioLicenceError) fail(e.code, e.status); throw e; }
-    stems.push({ kind, bytes: bound.bytes, ext: audioKind(bound.bytes), sha256: bound.asset_sha256, licence: bound.licence, ...extra });
+    let bound; try { bound = await resolveAssetLicence({ kind, audio: item.audio, licence: item.licence }, { ...licenceOptions, usage }); } catch (e) { if (e instanceof AudioLicenceError) fail(e.code, e.status); throw e; }
+    stems.push({ kind, bytes: bound.bytes, ext: audioKind(bound.bytes), sha256: bound.asset_sha256, licence: bound.licence, ...extra }); if (bound.licence.usage.attribution.required) attributions.push({ kind, sha256: bound.asset_sha256, text: bound.licence.usage.attribution.text });
   };
   if (req.narration !== undefined) await take('narration', req.narration); if (req.music !== undefined) await take('music', req.music);
   if (req.sfx !== undefined) { if (!Array.isArray(req.sfx) || req.sfx.length > LIMITS.maxSfx) fail('AUDIO_MIX_INVALID'); for (const s of req.sfx) await take('sfx', s, { start: num(s && s.start_seconds, 0, duration, 'AUDIO_MIX_INVALID', 0) }); }
   if (!stems.length) fail('AUDIO_MIX_INVALID');
-  return { duration, stems, musicGain: num(req.music_gain_db, -30, 0, 'AUDIO_MIX_INVALID', -14), sfxGain: num(req.sfx_gain_db, -30, 6, 'AUDIO_MIX_INVALID', -6), duck: req.duck === undefined ? true : req.duck === true ? true : req.duck === false ? false : fail('AUDIO_MIX_INVALID') };
+  return { duration, stems, attributions, musicGain: num(req.music_gain_db, -30, 0, 'AUDIO_MIX_INVALID', -14), sfxGain: num(req.sfx_gain_db, -30, 6, 'AUDIO_MIX_INVALID', -6), duck: req.duck === undefined ? true : req.duck === true ? true : req.duck === false ? false : fail('AUDIO_MIX_INVALID') };
 }
 
 // Pure and exported for tests: the exact ffmpeg argv (paths are the in-sandbox paths).
@@ -77,7 +81,7 @@ class AudioMixer {
       const audio = await port.readRegularOutput(path.join(outDir, 'output.wav'), LIMITS.outputBytes).catch(() => fail('AUDIO_MIX_OUTPUT_INVALID'));
       const report = await this.inspector.inspect(audio, { codecs: ['pcm_s16le'], sample_rate: 48000, channels: 2, expected_seconds: plan.duration, duration_tolerance: 0.15, target_lufs: TARGET.lufs, lufs_tolerance: this.lufsTolerance, max_true_peak_dbfs: -0.5 });
       if (!report.ok) fail('AUDIO_MIX_OUTPUT_INVALID');
-      return { audio, report };
+      return { audio, report, attributions: plan.attributions };
     } finally { this.active -= 1; if (dir) await rm(dir, { recursive: true, force: true }); }
   }
 }

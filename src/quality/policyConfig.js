@@ -1,7 +1,7 @@
 'use strict';
 // C3 server-owned policy configuration. Version and digest come from the server environment, NEVER from a customer-editable row or a request body.
 // The policy content itself is supplied by the server (deploy-time code/config) and is accepted only if it validates AND its canonical digest equals the pinned digest.
-const { validatePolicy, policyDigest, validEvidenceKey, normalizeEvidenceKey } = require('./creativeAcceptance');
+const { validatePolicy, policyDigest, validEvidenceKey, normalizeEvidenceKey, validTtl } = require('./creativeAcceptance');
 const REF = /^[A-Za-z0-9_.:-]{1,120}$/; const HEX = /^[0-9a-f]{64}$/;
 class QualityConfigError extends Error { constructor(code) { super(code); this.name = 'QualityConfigError'; this.code = code; } }
 // Only the exact string 'true' enables; anything else (unset, 'TRUE', '1', 'yes') is off.
@@ -14,7 +14,10 @@ function loadQualityConfig(env = process.env) {
   const sha256 = env && typeof env.CREATIVE_QUALITY_POLICY_SHA256 === 'string' ? env.CREATIVE_QUALITY_POLICY_SHA256 : null;
   const trusted = version && REF.test(version) && sha256 && HEX.test(sha256) ? { version, policy_sha256: sha256 } : null;
   const evidence_key = env && typeof env.CREATIVE_QUALITY_EVIDENCE_KEY === 'string' ? env.CREATIVE_QUALITY_EVIDENCE_KEY : null; // server secret; read from the host environment, never from a request or a table
-  return { enabled, blocking_authorisation_ref: blockingReference(env), trusted, evidence_key };
+  // FD-09: the maximum evidence lifetime is a REQUIRED setting with NO default (duration not approved). Only a plain positive integer inside the engineering guardrails counts; anything else is absent.
+  const rawTtl = env && typeof env.CREATIVE_QUALITY_EVIDENCE_TTL_SECONDS === 'string' && /^[1-9][0-9]{0,8}$/.test(env.CREATIVE_QUALITY_EVIDENCE_TTL_SECONDS) ? Number(env.CREATIVE_QUALITY_EVIDENCE_TTL_SECONDS) : null;
+  const evidence_ttl_seconds = validTtl(rawTtl) ? rawTtl : null;
+  return { enabled, evidence_ttl_seconds, blocking_authorisation_ref: blockingReference(env), trusted, evidence_key };
 }
 // Throws QualityConfigError unless the server-held policy is valid and matches the pinned version and digest. Returns the trusted pin.
 function resolveTrustedPolicy(config, policy) {
@@ -30,4 +33,9 @@ function resolveEvidenceKey(config, explicit) {
   if (!validEvidenceKey(key)) throw new QualityConfigError('QUALITY_EVIDENCE_KEY_MISSING');
   return normalizeEvidenceKey(key);
 }
-module.exports = { resolveEvidenceKey, QualityConfigError, loadQualityConfig, resolveTrustedPolicy };
+// FD-09: enabled with a missing, malformed or out-of-bounds TTL fails closed at construction.
+function resolveEvidenceTtl(config) {
+  if (!config || !validTtl(config.evidence_ttl_seconds)) throw new QualityConfigError('QUALITY_EVIDENCE_TTL_INVALID');
+  return config.evidence_ttl_seconds;
+}
+module.exports = { resolveEvidenceTtl, resolveEvidenceKey, QualityConfigError, loadQualityConfig, resolveTrustedPolicy };

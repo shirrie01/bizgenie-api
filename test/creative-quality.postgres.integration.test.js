@@ -6,6 +6,7 @@ const { createDrainedPool: Pool } = require('./helpers/drained-pg-pool');
 const { InMemoryQualityRepository, PostgresQualityRepository } = require('../src/quality/repository');
 const adminUrl = process.env.TEST_DATABASE_URL; const suite = adminUrl ? describe : describe.skip;
 const migration = readdirSync('supabase/migrations').find((f) => /^20261204\d*_create_creative_quality_records\.sql$/.test(f));
+const expiryMigration = readdirSync('supabase/migrations').find((f) => /^20261208\d*_add_quality_evidence_expiry_and_roster_digest\.sql$/.test(f));
 const SCOPE = (t = 'tenant_a') => ({ tenant_id: t, project_id: 'project_a', brand_id: 'brand_a', campaign_id: '11111111-1111-4111-8111-111111111111', content_item_id: '22222222-2222-4222-8222-222222222222', variant_id: '33333333-3333-4333-8333-333333333333' });
 const REV = '44444444-4444-4444-8444-444444444444';
 const record = (over = {}) => ({ record_id: randomUUID(), ...SCOPE(), revision_id: REV, subject_fingerprint: 'a'.repeat(64), policy_version: 'policy-v1', policy_sha256: 'b'.repeat(64), criteria: Array.from({ length: 10 }, (_, i) => ({ criterion: `c${i}`, status: 'passed', reasons: [] })), record_sha256: 'c'.repeat(64), created_at: '2026-12-04T10:00:00.000Z', ...over });
@@ -19,6 +20,7 @@ suite('creative_quality_records — real disposable PostgreSQL', () => {
     await owner.query(`create table public.campaign_revisions(tenant_id text,project_id text,brand_id text,campaign_id uuid,content_item_id uuid,variant_id uuid,revision_id uuid primary key,constraint campaign_revisions_owner_unique unique(tenant_id,project_id,brand_id,campaign_id,content_item_id,variant_id,revision_id))`);
     for (const t of ['tenant_a', 'tenant_b']) await owner.query('insert into public.campaign_revisions values($1,$2,$3,$4,$5,$6,$7)', [t, 'project_a', 'brand_a', SCOPE().campaign_id, SCOPE().content_item_id, SCOPE().variant_id, t === 'tenant_a' ? REV : '77777777-7777-4777-8777-777777777777']);
     await owner.query(readFileSync(`supabase/migrations/${migration}`, 'utf8').replaceAll('bizgenie_creative_quality_runtime', role));
+    await owner.query(readFileSync(`supabase/migrations/${expiryMigration}`, 'utf8')); // FD-08/FD-09 additive draft (20261208*), applied after the base draft
     runtime = new Pool({ connectionString: url, options: `-c role=${role}` }); repo = new PostgresQualityRepository({ pool: runtime });
   });
   after(async () => { try { const closed = await Promise.allSettled([runtime?.end(), owner?.end()]); const errors = closed.filter((r) => r.status === 'rejected').map((r) => r.reason); if (errors.length) throw new AggregateError(errors, 'fixture drain failed'); if (admin) { await admin.query(`drop database if exists "${db}"`); await admin.query(`drop role if exists "${role}"`); } } finally { await admin?.end(); } });
@@ -58,5 +60,14 @@ suite('creative_quality_records — real disposable PostgreSQL', () => {
     const res = await Promise.allSettled(Array.from({ length: 24 }, (_, i) => capped.insert(record({ record_sha256: (i.toString(16).padStart(2, '0') + 'c').repeat(22).slice(0, 64) }))));
     assert.equal(res.filter((r) => r.status === 'fulfilled').length, 5); assert.ok(res.filter((r) => r.status === 'rejected').every((r) => /QUALITY_RECORD_LIMIT/.test(r.reason.message)));
     assert.equal((await repo.listByRevision(SCOPE(), REV)).length, have + 5);
+  });
+  it('FD-09/FD-08 columns: stored when present, nullable for legacy rows, and constrained (hash shape, expiry after creation, roster required)', async () => {
+    const created = new Date('2026-12-04T10:00:00Z').toISOString(); const exp = new Date('2026-12-04T10:10:00Z').toISOString();
+    const withExpiry = await repo.insert(record({ record_sha256: '3'.repeat(64), created_at: created, evidence_expires_at: exp, roster_sha256: '4'.repeat(64) })); assert.equal(new Date(withExpiry.evidence_expires_at).toISOString(), exp); assert.equal(withExpiry.roster_sha256, '4'.repeat(64));
+    const legacy = await repo.insert(record({ record_sha256: '5'.repeat(64) })); assert.equal(legacy.evidence_expires_at, null); assert.equal(legacy.roster_sha256, null);
+    await assert.rejects(() => repo.insert(record({ record_sha256: '6'.repeat(64), roster_sha256: 'nothex' })), /check/);
+    await assert.rejects(() => repo.insert(record({ record_sha256: '7'.repeat(64), created_at: created, evidence_expires_at: created, roster_sha256: '4'.repeat(64) })), /check/, 'expiry must be after creation');
+    await assert.rejects(() => repo.insert(record({ record_sha256: '8'.repeat(64), created_at: created, evidence_expires_at: exp })), /check/, 'an expiring record must name its roster');
+    await assert.rejects(() => owner.query("update public.creative_quality_records set evidence_expires_at=now()"), /append-only/);
   });
 });

@@ -30,9 +30,11 @@ class PostgresQualityRepository {
     } catch (e) { try { await client.query('rollback'); } catch { /* connection already unusable */ } throw e; } finally { client.release(); }
   }
   async _insert(db, r) {
-    const cols = [...SCOPE_KEYS, 'revision_id', 'record_id', 'subject_fingerprint', 'policy_version', 'policy_sha256', 'criteria', 'record_sha256', 'created_at'];
-    const cast = { campaign_id: '::uuid', content_item_id: '::uuid', variant_id: '::uuid', revision_id: '::uuid', record_id: '::uuid', criteria: '::jsonb', created_at: '::timestamptz' };
-    const vals = [...scopeOf(r), r.revision_id, r.record_id, r.subject_fingerprint, r.policy_version, r.policy_sha256, JSON.stringify(r.criteria), r.record_sha256, r.created_at];
+    // FD-09/FD-08: evidence_expires_at and roster_sha256 exist only after the 20261208 draft migration; they are written when the record carries them.
+    const extra = ['evidence_expires_at', 'roster_sha256'].filter((k) => r[k] !== undefined && r[k] !== null);
+    const cols = [...SCOPE_KEYS, 'revision_id', 'record_id', 'subject_fingerprint', 'policy_version', 'policy_sha256', 'criteria', 'record_sha256', 'created_at', ...extra];
+    const cast = { evidence_expires_at: '::timestamptz', campaign_id: '::uuid', content_item_id: '::uuid', variant_id: '::uuid', revision_id: '::uuid', record_id: '::uuid', criteria: '::jsonb', created_at: '::timestamptz' };
+    const vals = [...scopeOf(r), r.revision_id, r.record_id, r.subject_fingerprint, r.policy_version, r.policy_sha256, JSON.stringify(r.criteria), r.record_sha256, r.created_at, ...extra.map((k) => r[k])];
     const n = vals.length; const scopeSql = SCOPE_KEYS.map((k, i) => `${k}=$${i + 1}${cast[k] || ''}`).join(' and ');
     const ins = await db.query(`insert into public.creative_quality_records(${cols.join(',')}) select ${cols.map((c, i) => `$${i + 1}${cast[c] || ''}`).join(',')} where (select count(*) from public.creative_quality_records where revision_id=$${SCOPE_KEYS.length + 1}::uuid and ${scopeSql}) < $${n + 1} on conflict(revision_id,record_sha256) do nothing returning *`, [...vals, this.max]);
     if (ins.rows[0]) return fromRow(ins.rows[0]);
