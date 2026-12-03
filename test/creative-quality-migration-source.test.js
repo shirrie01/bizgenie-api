@@ -3,7 +3,7 @@ const file = fs.readdirSync('supabase/migrations').find((f) => /^20261204\d*_cre
 test('creative_quality_records draft migration is source-only, RLS-forced, append-only and grants nothing to Supabase API roles', () => {
   assert.ok(file, 'migration is in the lane B range 20261204*');
   const s = fs.readFileSync(`supabase/migrations/${file}`, 'utf8');
-  assert.match(s, /NOT APPLIED/); assert.match(s, /Rollback note/); assert.match(s, /begin;/); assert.match(s, /commit;/);
+  assert.match(s, /NOT APPLIED/); assert.match(s, /ROLLBACK NOTE/); assert.match(s, /begin;/); assert.match(s, /commit;/);
   assert.equal((s.match(/create table public\./g) || []).length, 1); assert.match(s, /create table public\.creative_quality_records/);
   assert.match(s, /enable row level security/); assert.match(s, /force row level security/);
   assert.match(s, /foreign key\(tenant_id,project_id,brand_id,campaign_id,content_item_id,variant_id,revision_id\)references public\.campaign_revisions/);

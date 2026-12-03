@@ -2,15 +2,16 @@
 const assert = require('node:assert/strict'); const { describe, it } = require('node:test'); const { randomBytes } = require('node:crypto');
 const Q = require('../src/quality/creativeAcceptance'); const { CRITERIA, policyTemplate, policyDigest, subjectFingerprint, evaluate, validEvidenceKey, snapshotEvidence } = Q;
 const { createQualityService } = require('../src/quality/service'); const { InMemoryQualityRepository } = require('../src/quality/repository');
+const { syntheticRoster, TTL_ENV, validity } = require('./support/qualityTrust'); const ROSTER = syntheticRoster();
 const KEY = randomBytes(32).toString('hex');
 const SUBJECT = { content_kind: 'image', asset_version_id: 'a1', asset_sha256: 'a'.repeat(64), campaign_brief_id: 'cb', brand_brain_version: 1, provider: 'x', model: 'm' };
 const U = '11111111-1111-4111-8111-111111111111'; const U2 = '22222222-2222-4222-8222-222222222222';
 const SCOPE = { tenant_id: 'tenant_a', project_id: 'p', brand_id: 'b', campaign_id: U, content_item_id: U, variant_id: U };
 const policy = () => { const p = policyTemplate(); p.version = 'v1'; p.approved_by_ref = 'founder-1'; for (const c of CRITERIA) p.criteria[c].min_score = 5; return p; };
-const env = (p) => ({ CREATIVE_QUALITY_GATE_ENABLED: 'true', CREATIVE_QUALITY_POLICY_VERSION: p.version, CREATIVE_QUALITY_POLICY_SHA256: policyDigest(p) });
-const mk = (repoOpts) => { const p = policy(); const repo = new InMemoryQualityRepository(repoOpts); return { p, repo, svc: createQualityService({ env: env(p), policy: p, repository: repo, evidenceKey: KEY }) }; };
+const env = (p) => ({ CREATIVE_QUALITY_GATE_ENABLED: 'true', CREATIVE_QUALITY_POLICY_VERSION: p.version, CREATIVE_QUALITY_POLICY_SHA256: policyDigest(p), ...TTL_ENV });
+const mk = (repoOpts) => { const p = policy(); const repo = new InMemoryQualityRepository(repoOpts); return { p, repo, svc: createQualityService({ env: env(p), policy: p, repository: repo, evidenceKey: KEY, roster: ROSTER }) }; };
 const fp = subjectFingerprint(SUBJECT);
-const signed = (scope = SCOPE, rev = U, over = {}) => Object.fromEntries(CRITERIA.map((c) => { const e = { subject_fingerprint: fp, verdict: 'pass', score: 9, basis_ref: `b-${c}`, evaluator: { kind: 'human', id: 'r1', role: 'x' }, ...(over[c] || {}) }; e.evidence_digest = Q.evidenceDigest(c, e, fp, KEY, Q.scopeBinding(scope, rev)); return [c, e]; }));
+const signed = (scope = SCOPE, rev = U, over = {}) => Object.fromEntries(CRITERIA.map((c) => { const e = { subject_fingerprint: fp, verdict: 'pass', score: 9, basis_ref: `b-${c}`, evaluator: { kind: 'human', id: 'r1', role: 'x' }, ...validity(), ...(over[c] || {}) }; e.evidence_digest = Q.evidenceDigest(c, e, fp, KEY, Q.scopeBinding(scope, rev)); return [c, e]; }));
 const assess = (svc, evidence, over = {}) => svc.assess({ scope: SCOPE, revision_id: U, subject: SUBJECT, evidence, ...over });
 
 describe('MINOR-1 evidence is snapshotted once and verification reads the same frozen snapshot', () => {

@@ -1,6 +1,8 @@
 const { MediaAssetUnavailableError, MediaConfigurationError, MediaPersistenceError } = require("./errors");
 const { decideRelease, decideNoIntakeRelease, releaseSql, displayableSql, expiredSql, GENERATE_REFERENCE_RIGHTS } = require("../reference-studio/referenceGuard");
 const { MediaAssetSchema } = require("./schema");
+const { assertStampedIfFlagged } = require("../reference-lifecycle/releasePaths");
+const { provenanceGate } = require("../reference-lifecycle/provenance");
 
 function copy(value) {
   return value ? structuredClone(value) : value;
@@ -14,13 +16,16 @@ class MediaAssetRepository {
 }
 
 class InMemoryMediaAssetRepository extends MediaAssetRepository {
-  constructor({ assets = [] } = {}) {
+  constructor({ assets = [], generationVerifier = null, requireProvenance = false } = {}) {
     super();
+    this.generationVerifier = typeof generationVerifier === "function" ? generationVerifier : null;
+    this.requireProvenance = requireProvenance === true;
     this.assets = new Map();
     for (const asset of assets) this.create(asset);
   }
 
   async create(value) {
+    assertStampedIfFlagged(value); // FD-05: internal_release_path only from a server-side stamper, never from request input
     const asset = MediaAssetSchema.parse(value);
     if (asset.source_kind === "reference" && !asset.brand_id) throw new MediaPersistenceError();
     if (this.assets.has(asset.asset_id)) throw new MediaPersistenceError();
@@ -49,6 +54,7 @@ class InMemoryMediaAssetRepository extends MediaAssetRepository {
     if (!asset || asset.media_kind !== mediaKind || !asset.allowed_uses.includes(requiredRight)) return null;
     if (!this.releasable(asset, requiredRight, now)) return null;
     if (asset.source_kind === "reference" && (!brandId || asset.brand_id !== brandId)) return null;
+    if (!(await provenanceGate({ asset, requiredRight, verifier: this.generationVerifier, required: this.requireProvenance }))) return null; // FD-06
     return asset;
   }
 
@@ -92,10 +98,12 @@ class InMemoryMediaAssetRepository extends MediaAssetRepository {
 }
 
 class PostgresMediaAssetRepository extends MediaAssetRepository {
-  constructor({ pool }) {
+  constructor({ pool, generationVerifier = null, requireProvenance = false }) {
     super();
     if (!pool || typeof pool.query !== "function") throw new TypeError("A PostgreSQL pool is required");
     this.pool = pool;
+    this.generationVerifier = typeof generationVerifier === "function" ? generationVerifier : null;
+    this.requireProvenance = requireProvenance === true;
   }
 
   async initialize() {
@@ -139,6 +147,7 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
   }
 
   async create(value) {
+    assertStampedIfFlagged(value); // FD-05: internal_release_path only from a server-side stamper, never from request input
     const asset = MediaAssetSchema.parse(value);
     if (asset.source_kind === "reference" && !asset.brand_id) throw new MediaPersistenceError();
     try {
@@ -198,7 +207,9 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
             AND ${releaseSql("a", "i", "$7", "$5")}`,
         [assetId, tenantId, projectId, mediaKind, requiredRight, brandId || null, now]
       );
-      return result.rows[0] ? this.toAsset(result.rows[0]) : null;
+      const found = result.rows[0] ? this.toAsset(result.rows[0]) : null;
+      if (found && !(await provenanceGate({ asset: found, requiredRight, verifier: this.generationVerifier, required: this.requireProvenance }))) return null; // FD-06
+      return found;
     } catch (_error) {
       throw new MediaPersistenceError();
     }

@@ -42,3 +42,20 @@ R2 majors M-C1 (reference_only release), M-B1 (forgeable evidence), M-B2 (unboun
 
 ## Outstanding gates carried into the freeze
 Exact-head independent (Codex) review of every lane; WEB #100 premium-browser and Cloudflare Pages failures; PostgreSQL 17 full migration rehearsal (drafts `20261204090000`, `20261205090000`, `20261206090000`); production evaluator and licence-resolver wiring; evidence expiry; reference expiry sweeper and ingest-path decision; Cloud Run runtime evidence (packet A-01); all founder policy decisions listed above.
+
+## integration/acc-02 (post-freeze, FD lanes A–D merged)
+- Frozen candidate unchanged: code 7b8892b4d919968c02a0ef615f47b9bd29ce1d59.
+- acc-02 CODE head 6b8765b84a2a77e7b124f42127251bac07f3e4f2 (SUPERSEDED, hosted CI run 47006413949 FAILED: PG integration tests broke on a provenance truncate guard; corrected in the next code head recorded below): local `npm test` 1762 tests, 1750 pass, 0 fail, 12 skipped; journey PASS; 16/16 mutations; PG17.12 full-chain rehearsal ok:true (see REMAINING_DEFECTS 8). Hosted CI run 47006413949 on that head FAILED. Corrected code head is 338efd7454772ecd50387656a70477a2a2c173ab (PG17 rehearsal ok:true, chain sha c7cbe60b…, 49 checks); hosted CI run 47006910266 SUCCESS on that exact code head (all three jobs incl. PostgreSQL 17 migration rehearsal).
+- Any later documentation-only commit carries no CI claim. Lane B-2 PR #304 head 884ac2ff (auto PR run 47004802405 success) is an ancestor of this head. No Codex verdict exists on these lanes; Claude reviews are not independent acceptance.
+
+## BG-ACC-02 security closure (integration/acc-02, source only)
+- Frozen ACC-01 and the prior acc-02 code head `338efd74` unchanged. New ACC-02 CODE head `f87503890c7832229808731e687b244b0d46894b`: hosted CI run 47077122694 SUCCESS (Node tests, Docker/Buildpack, PostgreSQL 17 migration rehearsal). An earlier head `b0bd12fd` failed hosted CI (run 47076233302) on a stale check name in `test/acc02-d-pg17-rehearsal.test.js`; fixed.
+- Local with a disposable PG17 container: full `npm test` 2075 tests, 2066 pass, 0 fail, 9 skipped; journey PASS; 16/16 mutations; PG17.12 rehearsal ok:true with 54 draft checks over 45 migrations through `20261209090000`, chain sha256 `da0e8412e336a4c9be1e919c1365c51ddc97f0cee068bc36f8748822a63e5e09`.
+- Detail and residual risks: `lanes/ACC02.md`. New separate packet: `approvals/A-07-real-host-sandbox-diagnostic-packet.md` (not approved, not executed).
+- Documentation-only commits after the code head carry no CI claim. No Codex verdict exists on any of this.
+
+## BG-ACC-02 final integration preparation
+- Verified code head `f87503890c7832229808731e687b244b0d46894b` (CI 47077122694) and docs head `982babf39ffb20cc1bd789e8dc23071bdcb487d0` are preserved as ancestors. Frozen ACC-01 `7b8892b4…` unchanged.
+- Draft PR [shirrie01/bizgenie-api#307](https://github.com/shirrie01/bizgenie-api/pull/307): head `integration/acc-02`, base `integration/acc-01` (frozen), draft, not merged, not to main.
+- New code head `2cdf2bb3f19f563356d91a096f4868e6613f5af6` (assurance mount `src/assurance/mount.js` + `index.js`, mount tests, packets, design docs): hosted CI run 47078890926 SUCCESS, all 3 jobs incl. PG17. Local `npm test` 1781 tests, 1769 pass, 0 fail, 12 skipped (PG-gated tests skipped locally; they passed against PG17 on the previous head and in hosted CI).
+- Documentation commits after `2cdf2bb3` carry no CI claim. No Codex verdict exists.
