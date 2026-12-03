@@ -821,6 +821,8 @@ async function createProductionApp({ env = process.env, logger = console } = {})
   });
   // BG-ACC-02: compose (never enable) the assurance safeguards; no deps are injected, so every unapproved component stays closed. Not passed to createApp.
   const assurance = mountAssurance({ env, logger });
+  // BG-ACC-04 C4: closed unless BIZGENIE_CREATIVE_INTELLIGENCE_ENABLED=true; reuses the composed billing, social-publishing and learning services.
+  const creativeIntelligenceService = require('./src/creative-intelligence/composition').composeCreativeIntelligence({ env, billingRepository: billing.billingRepository, socialService: premium.socialPublishingService, learningService: premium.learningService });
   return {
     app: createApp({
       authorizationRepository,
@@ -854,6 +856,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
       mediaIntakeService: premium.mediaIntakeService,
       socialPublishingService: premium.socialPublishingService,
       learningService: premium.learningService,
+      creativeIntelligenceService,
       strategyWorkflowService: premium.strategyWorkflowService,
       corsConfig: loadCorsConfig({ env }),
       logger,
@@ -876,6 +879,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     mediaAssetRepository: media.mediaAssetRepository,
     media,
     premium,
+    creativeIntelligenceService,
     servicePrincipalVerifier,
     assurance,
     stripeSubscriptionService: stripe.stripeSubscriptionService,
