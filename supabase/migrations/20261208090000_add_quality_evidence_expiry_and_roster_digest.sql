@@ -2,7 +2,7 @@
 -- Additive to 20261204090000_create_creative_quality_records.sql (must run after it). Records the earliest evidence expiry and the evaluator-roster digest that vouched for a quality record.
 -- Both columns are NULLABLE so existing (pre-expiry) rows stay valid; the application never writes an unattested or expired record. Durations are NOT approved: no default lifetime is set here.
 -- The table stays append-only (existing trigger) and the runtime role keeps select+insert only; this migration adds no grant and no role.
--- Rollback note (no down migration): before any row uses the columns, `alter table public.creative_quality_records drop column evidence_expires_at, drop column roster_sha256;`. After records exist, supersede through a new migration.
+-- Rollback note (no down migration): before any row uses the columns, `alter table public.creative_quality_records drop column evidence_expires_at, drop column roster_sha256;`. Dropping the columns DISCARDS recorded evidence expiry and roster digests (irreversible; export first). After records exist, supersede through a new migration. Roll back 20261209 independently (policy-only).
 begin;
 select pg_advisory_xact_lock(hashtextextended('creative-quality.evidence-expiry.v1',0));
 do $preflight$

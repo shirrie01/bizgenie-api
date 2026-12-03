@@ -5,8 +5,12 @@
 --  3. public.reference_deletion_tombstones   append-only audit metadata for a deleted reference (ids, sha256, reason, times). It has NO media, key, URL or bucket column.
 -- The retention executor is NOT part of this migration and nothing here deletes anything (RETENTION_DELETION_ENABLED stays off).
 -- Requires 20261206090000_add_media_asset_internal_release_path.sql.
--- ROLLBACK NOTE: no down migration. To undo: drop the constraint trigger media_assets_release_provenance_chk, drop the FK media_assets_internal_release_path_fk,
--- re-add media_assets_internal_release_path_chk from 20261206090000, then drop the three tables and their functions.
+-- ROLLBACK NOTE (no down migration). ORDER MATTERS; steps 4 to 5 IRREVERSIBLY DESTROY THE PROVENANCE AND DELETION-TOMBSTONE AUDIT TRAIL (export first; tombstones are the only record of deleted references):
+--   1. drop trigger media_assets_release_provenance_chk on public.media_assets;  2. alter table public.media_assets drop constraint media_assets_internal_release_path_fk;
+--   3. drop constraint media_assets_internal_release_path_chk (the 20261207 version) and re-add it exactly as in 20261206090000 (so flagged rows stay constrained);
+--   4. drop table public.media_asset_release_provenance; drop table public.reference_deletion_tombstones; drop table public.media_release_paths;  (registry last: provenance and the FK reference it)
+--   5. drop function public.require_internal_release_provenance(); drop function public.protect_append_only_lifecycle_rows();
+--   Do NOT touch public.protect_media_asset_authority(): 20261207 does not replace it. This migration creates no role and grants no schema usage; the tables are revoked from PUBLIC, anon, authenticated and service_role.
 begin;
 
 create table if not exists public.media_release_paths (
