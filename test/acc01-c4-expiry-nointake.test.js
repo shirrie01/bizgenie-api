@@ -10,6 +10,7 @@ const { PostgresMediaAssetRepository } = require('../src/media/repository');
 const { CustomerReferenceImageService } = require('../src/media/customerReferenceImageService');
 const { PostgresGenerationQuoteService } = require('../src/generation-quotes/service');
 const { decideRelease, decideNoIntakeRelease, isExpired, releaseSql, noIntakeReleaseSql, displayableSql, expiredSql, providerReleaseSql, NO_INTAKE_ROW } = require('../src/reference-studio/referenceGuard');
+const { autoStamp } = require('./helpers/acc02-stamp');
 const { harness, readyRow, actor, scope, png } = require('./helpers/acc01-intake-fake');
 
 const NOW = new Date('2026-12-02T12:00:00.000Z'), at = (ms) => new Date(NOW.getTime() + ms);
@@ -47,7 +48,7 @@ test('(b) loader end to end: a reference asset claiming generate.reference with 
     ['approved internal path', assetOf(ID, { internal_release_path: 'platform_reference_ingest' }), true], ['platform generated', generated(ID), true],
   ];
   for (const right of [GEN, VID]) for (const [label, asset, ok] of cases) {
-    const repository = new InMemoryMediaAssetRepository(); await repository.create(asset); const { loader, reads } = mkLoader(repository);
+    const repository = autoStamp(new InMemoryMediaAssetRepository()); await repository.create(asset); const { loader, reads } = mkLoader(repository);
     if (ok) { assert.deepEqual((await loader.load({ ...req(), required_right: right, ...(asset.source_kind === 'generated' ? { brand_id: undefined } : {}) })).data, png, label); }
     else { await assert.rejects(loader.load(req(ID, right)), { code: 'MEDIA_ASSET_NOT_AVAILABLE' }, label); assert.equal(reads.length, 0); }
   }
@@ -58,7 +59,7 @@ test('(b) loader end to end: a reference asset claiming generate.reference with 
   // a generate-claiming asset requested only for campaign.preview (not provider egress) is unchanged
   assert.equal((await repository.findAuthorizedReference({ assetId: ID, tenantId: scope.tenant_id, projectId: scope.project_id, brandId: scope.brand_id, requiredRight: 'campaign.preview', now: NOW })).asset_id, ID);
   // an intake row still wins over the flag: a reference_only intake on a flagged asset is denied
-  const both = new InMemoryMediaAssetRepository(); await both.create(assetOf(ID, { internal_release_path: 'platform_reference_ingest' })); both.setIntake(ID, intakeRow({ use_scope: 'reference_only' }));
+  const both = autoStamp(new InMemoryMediaAssetRepository()); await both.create(assetOf(ID, { internal_release_path: 'platform_reference_ingest' })); both.setIntake(ID, intakeRow({ use_scope: 'reference_only' }));
   await assert.rejects(mkLoader(both).loader.load(req()), { code: 'MEDIA_ASSET_NOT_AVAILABLE' });
 });
 
@@ -96,8 +97,9 @@ test('Postgres repository SQL: the no-intake rule is in the statement, bound to 
   const full = { ...assetOf(ID) }; const pool2 = { query: async (sql, params) => { seen.push({ sql, params }); return { rows: [{ ...full, created_at: new Date(full.created_at) }], rowCount: 1 }; } };
   const repo2 = new PostgresMediaAssetRepository({ pool: pool2 }); seen.length = 0;
   await repo2.create(assetOf(ID)); assert.ok(!seen[0].sql.includes('internal_release_path')); assert.equal(seen[0].params.length, 18);
-  await repo2.create(assetOf(ID, { internal_release_path: 'platform_reference_ingest' })); assert.ok(seen[1].sql.includes('internal_release_path')); assert.equal(seen[1].params[18], 'platform_reference_ingest');
+  await autoStamp(repo2).create(assetOf(ID, { internal_release_path: 'platform_reference_ingest' })); assert.ok(seen[1].sql.includes('internal_release_path')); assert.equal(seen[1].params[18], 'platform_reference_ingest');
   await assert.rejects(repo2.create(assetOf(ID, { internal_release_path: 'customer_says_so' })), /./);
+  await assert.rejects(new PostgresMediaAssetRepository({ pool: pool2 }).create(assetOf(ID, { internal_release_path: 'platform_reference_ingest' })), { code: 'RELEASE_PATH_DENIED' }); // FD-05: unstamped input is refused
 });
 
 test('(a) in-memory repository: preview and listings at the exact expiry instant, revoked and reference_only', async () => {
