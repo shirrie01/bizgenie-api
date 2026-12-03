@@ -38,6 +38,6 @@ describe('acc02-d rehearsal guards and generic ordering (source)', () => {
     const failed = Object.entries(res).filter(([k, x]) => !k.startsWith('_') && !x.ok).map(([k, x]) => `${k}: ${x.error || JSON.stringify(x.detail)}`);
     assert.deepEqual(failed, []);
     assert.ok(Object.keys(res).filter((k) => !k.startsWith('_')).length >= 40);
-    for (const k of ['quality_DOCUMENTED_RISK_runtime_select_policy_using_true_sees_all_tenants', 'quality_tenant_fk_denies_cross_tenant_insert', 'intake_tenant_isolation_no_policy_no_grants_deny_all', 'rollback_all_three_committed_reverse_order_then_reapply_identical_state']) assert.ok(res[k] && res[k].ok, k);
+    for (const k of ['quality_runtime_rls_tenant_scoped_fail_closed_cross_tenant_negative', 'quality_tenant_fk_denies_cross_tenant_insert', 'intake_tenant_isolation_no_policy_no_grants_deny_all', 'rollback_all_three_committed_reverse_order_then_reapply_identical_state']) assert.ok(res[k] && res[k].ok, k);
   });
 });
