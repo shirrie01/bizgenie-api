@@ -20,7 +20,8 @@ const UNRESOLVED_STATES = Object.freeze(['dispatching', 'ambiguous']);
 const CLAIMED_STATES = Object.freeze(['resolving_generated', 'resolving_not_generated']);
 const PENDING_STATES = Object.freeze([...UNRESOLVED_STATES, ...CLAIMED_STATES]);
 const EVIDENCE_REF = /^[A-Za-z0-9][A-Za-z0-9._:/-]{2,127}$/;
-const REF = /^[A-Za-z0-9._:/-]{1,200}$/;
+// Provider operation references: 1..1000 chars, matching the video schema provider_job_id contract (BG-ACC-04 Veo 205-char operation names). Never truncated; out of range -> no reference (fail closed).
+const REF = /^[A-Za-z0-9._:/-]{1,1000}$/;
 
 function classifyProviderOutcome(error) {
   if (error && (error.dispatchOutcome === 'rejected' || DEFINITIVE_REJECTION_CODES.includes(error.code))) return 'definitive';
