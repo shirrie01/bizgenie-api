@@ -1,5 +1,5 @@
 const express = require("express");
-const { sendGenerationBillingError } = require("../generation-billing");
+const { sendGenerationBillingError, assertSharedDispatchLedger } = require("../generation-billing");
 const {
   ImageGenerationValidationError,
   formatZodIssues,
@@ -25,6 +25,8 @@ function createImageGenerationRouter({
   if (!service) {
     throw new Error("An image generation service is required");
   }
+  // The billing orchestrator and the image provider guard must share ONE durable ledger (or neither): see generation-billing/dispatch.js.
+  assertSharedDispatchLedger({ orchestrator: generationBillingOrchestrator, guard: service.dispatchGuard, path: "image" });
 
   const router = express.Router();
 
@@ -40,6 +42,8 @@ function createImageGenerationRouter({
             job: res.locals.generationJob,
             expectedExecutionClass: "image.normal",
             operation,
+            resumeIfNotDispatched: service.dispatchGuard && service.dispatchGuard.ledger,
+            recover: () => service.recoverCompleted(input.generation_id, res.locals.generationJob),
           })
         : await operation();
       logger.info?.("image generation completed", {

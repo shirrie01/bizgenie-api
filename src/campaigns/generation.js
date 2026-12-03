@@ -1,6 +1,7 @@
 const { randomUUID, createHash } = require("node:crypto");
 const { resolveBrandBrainContext } = require("../brand-brain");
 const { emptyContent } = require("./schema");
+const { createDispatchScope, assertSharedDispatchLedger } = require("../generation-billing/dispatch");
 const { GenerationIncompleteError, extractSections, findMissingSections } = require("../generation");
 
 class CampaignStrategyValidationError extends Error {
@@ -318,9 +319,10 @@ function compileCampaignPrompt({ campaign, item, variant, brandContext, evidence
 }
 
 class CampaignVariantGenerationService {
-  constructor({ repository, brandBrainRepository, mediaAssetRepository, generationJobService, generationBillingOrchestrator, scriptGenerator, branding, now = () => new Date() }) {
-    Object.assign(this, { repository, brandBrainRepository, mediaAssetRepository, generationJobService, generationBillingOrchestrator, scriptGenerator, branding, now });
+  constructor({ repository, brandBrainRepository, mediaAssetRepository, generationJobService, generationBillingOrchestrator, scriptGenerator, branding, dispatchGuard = null, now = () => new Date() }) {
+    Object.assign(this, { dispatchGuard, repository, brandBrainRepository, mediaAssetRepository, generationJobService, generationBillingOrchestrator, scriptGenerator, branding, now });
     if (!repository || !brandBrainRepository || !generationJobService || !generationBillingOrchestrator || !scriptGenerator) throw new TypeError("Campaign generation dependencies are required");
+    assertSharedDispatchLedger({ orchestrator: generationBillingOrchestrator, guard: dispatchGuard, path: "text" });
   }
 
   async generate({ authorization, campaignId, variantId, expectedCampaignVersion, idempotencyKey, executionMode = "ai", executionBrief = "", suppliedAssets = [] }) {
@@ -416,10 +418,15 @@ class CampaignVariantGenerationService {
     const generation = await this.generationBillingOrchestrator.execute({
       job,
       expectedExecutionClass: "text.standard",
+      resumeIfNotDispatched: this.dispatchGuard && this.dispatchGuard.ledger,
       operation: async () => {
+        // BG-ACC-04 C2: every provider call of this job (strategy, then draft) runs behind ONE durable dispatch marker with outcome classification; the marker closes when the provider phase ends.
+        const dispatchScope = createDispatchScope({ guard: this.dispatchGuard, job, generationId: job.job_id });
+        const providerCall = this.dispatchGuard ? (...args) => dispatchScope.run(() => this.scriptGenerator(...args)) : (...args) => this.scriptGenerator(...args); // no ledger: legacy behaviour
+        try {
         // Stage A: generate strategy only. Do not draft until the selected
         // strategy has passed the existing evidence and strategy validators.
-        const strategyGeneration = await this.scriptGenerator(compiledPrompt, {
+        const strategyGeneration = await providerCall(compiledPrompt, {
           branding: this.branding,
           promptOptions: {
             platform: target.variant.platform,
@@ -461,7 +468,7 @@ class CampaignVariantGenerationService {
           resolvedEvidence.selected_strategy
         );
 
-        const draftGeneration = await this.scriptGenerator(
+        const draftGeneration = await providerCall(
           [compiledPrompt, executionContract].join("\n\n"),
           {
             branding: this.branding,
@@ -545,6 +552,7 @@ class CampaignVariantGenerationService {
           payload: { variant_id: variantId, content, change_reason: "Generated draft for founder review" },
         });
         return result;
+        } finally { await dispatchScope.finish(); }
       },
     });
 

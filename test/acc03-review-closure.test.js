@@ -39,9 +39,9 @@ test('A: sameDurableLedger requires the same ledger (object or explicit bindingI
 test('A: the video router refuses to start when the orchestrator and the video guard do not share one ledger', async () => {
   const f = await fixture(); const provider = { submit: async () => ({}), poll: async () => ({}) };
   const mk = (guard, orch) => () => createVideoGenerationRouter({ service: videoService(provider, guard).service, generationBillingOrchestrator: orch, logger: {} });
-  assert.throws(mk(null, f.worker()), /VIDEO_DISPATCH_LEDGER_MISMATCH/, 'orchestrator ledger, video guard absent');
-  assert.throws(mk({ ledger: f.ledger }, f.worker(null)), /VIDEO_DISPATCH_LEDGER_MISMATCH/, 'video guard ledger, orchestrator without one');
-  assert.throws(mk({ ledger: new InMemoryDispatchLedger() }, f.worker()), /VIDEO_DISPATCH_LEDGER_MISMATCH/, 'two different ledgers');
+  assert.throws(mk(null, f.worker()), /DISPATCH_LEDGER_MISMATCH/, 'orchestrator ledger, video guard absent');
+  assert.throws(mk({ ledger: f.ledger }, f.worker(null)), /DISPATCH_LEDGER_MISMATCH/, 'video guard ledger, orchestrator without one');
+  assert.throws(mk({ ledger: new InMemoryDispatchLedger() }, f.worker()), /DISPATCH_LEDGER_MISMATCH/, 'two different ledgers');
   assert.doesNotThrow(mk({ ledger: f.ledger }, f.worker())); assert.doesNotThrow(mk(null, f.worker(null)), 'legacy: neither configured'); assert.doesNotThrow(mk(null, undefined), 'no billing at all');
 });
 test('A (negative restart): partial configuration cannot produce a second provider call; unmarked reservation is NOT resumed', async () => {
