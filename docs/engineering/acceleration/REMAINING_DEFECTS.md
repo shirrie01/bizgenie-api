@@ -48,3 +48,13 @@ Not safe to continue without a decision or approval: anything in the Founder/App
 - Quality records RLS `using(true)` risk: confirmed by lane D, still unfixed. Needs a founder-approved policy before apply.
 - Lane B: evaluator roster ships EMPTY and unapproved; evidence TTL has no default; the real licence `load`, licence-type and media-type vocabularies, evidence HMAC key rotation and the per-revision record cap as a DB constraint remain open. `MEDIA_RELEASE_REQUIRE_C5` untouched (default OFF).
 - Lane A: the retention executor and sweeper are not implemented (by design); the 30-day and 250 MB values remain proposals pending legal and capacity review.
+
+## BG-ACC-02 closure status
+- Quality-records `using(true)` RLS: **fixed in source** by draft `20261209090000` (tenant+project+brand scoped, fail closed) with scoped repository, real-PG and PG17 cross-tenant negative tests. Residual: scope is chosen by the trusted server; a compromised runtime login could pick another tenant (needs per-tenant role/JWT claim). Not applied anywhere (A-03).
+- Provenance TRUNCATE: no trigger (it breaks legitimate `TRUNCATE ... CASCADE` cleanup); privilege audit proves API and runtime roles hold no TRUNCATE/UPDATE/DELETE. Residual: owner and superuser can truncate.
+- Rollback notes corrected and exercised (20261204, 06, 07, 08, 09). Irreversible data-loss warnings recorded.
+- Integration wiring prepared (`src/assurance/composition.js`, not mounted in `index.js`): roster closed (empty, unapproved), no TTL default, audio licence needs an injected stored-metadata loader (none exists), release stamper needs host verifiers (none exist), retention deletion never enabled. Real production wiring still needs founder-approved roster identities, TTL, licence store and verifiers.
+- Upload: mounted route keeps its 32 MiB buffered ceiling; the 250 MB cap is a proposal and not operational (streaming path absent).
+- PG16 loopback instance: not running; disposable data directory removed. `/var/tmp/pg-c4` exists in this container and was not created by this session, so it was left alone.
+- Real-host diagnostic: A-07 packet prepared; defects (fingerprint UID mapping, compositor umask on a real host) remain open until approved and run.
+- Still open: evidence HMAC key rotation, per-revision cap as a DB constraint, WEB/Codex items (FD-01/02, hosted Premium/preview), independent review of ACC-02.
