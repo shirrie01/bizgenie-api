@@ -9,12 +9,14 @@ const { AudioMixer, buildMixArgs, validateMix } = require('../src/media/audioMix
 const have = fs.existsSync('/usr/bin/ffmpeg') && fs.existsSync('/usr/bin/ffprobe');
 const sandboxUsable = have && fs.existsSync('/usr/bin/bwrap') && spawnSync('/usr/bin/bwrap', ['--unshare-all', '--unshare-net', '--unshare-user', '--disable-userns', '--assert-userns-disabled', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--uid', '65534', '--gid', '65534', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--', '/usr/bin/true'], { stdio: 'ignore' }).status === 0;
 const NOW = new Date('2026-12-02T12:00:00Z');
-const lic = (o = {}) => ({ licence_type: 'fixture', licensor: 'BizGenie Synthetic Fixture', term: { start: '2026-01-01', end: null }, territory: ['WORLDWIDE'], proof_ref: 'fixture:synthetic-001', asset_sha256: 'a'.repeat(64), ...o });
+const lic = (o = {}) => ({ licence_type: 'fixture', licensor: 'BizGenie Synthetic Fixture', term: { start: '2026-01-01', end: null }, territory: ['WORLDWIDE'], proof_ref: 'fixture:synthetic-001', asset_sha256: 'a'.repeat(64),
+  commercial_use: true, verification: { status: 'verified', verified_at: '2026-06-01T00:00:00Z', verifier_ref: 'synthetic:verifier-001' }, usage: { media_types: ['organic_social', 'paid_social'], derivative_rights: true, mix_rights: true, attribution: { required: false, text: null } }, ...o });
+const USE = { commercial: true, territory: 'GB', media_type: 'organic_social' }; const UREQ = { ...USE, derivative: true, mix: true }; // explicit usage request (FD-07)
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 // server-side registry used as the injected resolver: bound(kind, audio) registers the trusted record for exactly these bytes and returns the request item a caller would send
 const ENTRIES = []; const resolver = (q) => createRegistryResolver(ENTRIES)(q);
 const bound = (kind, audio, o = {}) => { const licence = lic({ asset_sha256: sha(audio), ...o }); ENTRIES.push({ kind, record: licence }); return { audio, licence }; };
-const LO = { allowFixture: true, now: NOW, resolver };
+const LO = { allowFixture: true, now: NOW, resolver, usage: UREQ };
 const MO = (extra = {}) => ({ licenceOptions: { allowFixture: true, now: NOW }, licenceResolver: resolver, ...extra });
 const req = (o = {}) => ({ execution_id: 'e1', generation_id: 'g1', user_id: 'u1', project_id: 'p1', kind: 'narration', text: 'Meet the brand', duration_seconds: 3, ...o });
 async function gen(o) { const p = new FixtureAudioGenerationProvider(); const s = { ...(await p.submit(req(o))), user_id: 'u1', project_id: 'p1' }; let r; do { r = await p.poll(s); } while (r.status === 'processing'); return r.asset_source.bytes; }
@@ -68,10 +70,10 @@ test('licence term dates are strict calendar dates: impossible dates, hours, min
 });
 test('licence binds to the bytes and to a server-side resolver (review M-D1): caller-supplied licence alone is never sufficient', async () => {
   const audio = await gen(); const item = { kind: 'music', audio, licence: lic({ asset_sha256: sha(audio) }) }; const reg = createRegistryResolver([{ kind: 'music', record: item.licence }]);
-  const code = async (asset, o = {}) => { try { await resolveAssetLicence(asset, { allowFixture: true, now: NOW, resolver: reg, ...o }); return 'OK'; } catch (e) { assert.ok(e instanceof AudioLicenceError); return e.code; } };
-  assert.equal(await code(item), 'OK'); const r = await resolveAssetLicence(item, { allowFixture: true, now: NOW, resolver: reg }); assert.equal(r.asset_sha256, sha(audio)); assert.ok(Object.isFrozen(r.licence)); assert.notEqual(r.bytes, audio, 'a private copy is returned'); assert.deepEqual(r.bytes, audio);
+  const code = async (asset, o = {}) => { try { await resolveAssetLicence(asset, { allowFixture: true, now: NOW, resolver: reg, usage: UREQ, ...o }); return 'OK'; } catch (e) { assert.ok(e instanceof AudioLicenceError); return e.code; } };
+  assert.equal(await code(item), 'OK'); const r = await resolveAssetLicence(item, { allowFixture: true, now: NOW, resolver: reg, usage: UREQ }); assert.equal(r.asset_sha256, sha(audio)); assert.ok(Object.isFrozen(r.licence)); assert.notEqual(r.bytes, audio, 'a private copy is returned'); assert.deepEqual(r.bytes, audio);
   assert.equal(await code(item, { resolver: undefined }), 'AUDIO_LICENCE_RESOLVER_REQUIRED'); assert.equal(await code(item, { resolver: 'x' }), 'AUDIO_LICENCE_RESOLVER_REQUIRED');
-  await assert.rejects(resolveAssetLicence(item, { allowFixture: true, now: NOW }), (e) => e.status === 503);
+  await assert.rejects(resolveAssetLicence(item, { allowFixture: true, now: NOW, usage: UREQ }), (e) => e.status === 503);
   // other bytes paired with a valid-looking "owned" record: the record's hash does not match the bytes
   const other = await gen({ text: 'Different words entirely' }); assert.equal(await code({ ...item, audio: other }), 'AUDIO_LICENCE_ASSET_MISMATCH');
   // a forged record with the right hash and a made-up proof that the server does not hold
@@ -86,21 +88,21 @@ test('licence binds to the bytes and to a server-side resolver (review M-D1): ca
   assert.equal(await code(item, { resolver: async () => { throw new Error('db down'); } }), 'AUDIO_LICENCE_RESOLVER_UNAVAILABLE'); assert.equal(await code(item, { resolver: async () => null }), 'AUDIO_LICENCE_NOT_FOUND');
   assert.equal(await code({ ...item, licence: undefined }), 'AUDIO_LICENCE_REQUIRED'); assert.equal(await code({ ...item, audio: 'x' }), 'AUDIO_MIX_INPUT_INVALID'); assert.equal(await code({ kind: 'podcast', audio, licence: item.licence }), 'AUDIO_ASSET_KIND_INVALID');
   // mutating the caller's buffer after the call started cannot swap the audio that was hashed
-  const mut = Buffer.from(audio); const it2 = { kind: 'music', audio: mut, licence: lic({ asset_sha256: sha(audio) }) }; const res = await resolveAssetLicence(it2, { allowFixture: true, now: NOW, resolver: async (q) => { mut[100] ^= 0xff; return createRegistryResolver([{ kind: 'music', record: it2.licence }])(q); } }); assert.equal(sha(res.bytes), sha(audio));
+  const mut = Buffer.from(audio); const it2 = { kind: 'music', audio: mut, licence: lic({ asset_sha256: sha(audio) }) }; const res = await resolveAssetLicence(it2, { allowFixture: true, now: NOW, usage: UREQ, resolver: async (q) => { mut[100] ^= 0xff; return createRegistryResolver([{ kind: 'music', record: it2.licence }])(q); } }); assert.equal(sha(res.bytes), sha(audio));
 });
 test('mix validation is strict before any process: unlicensed or expired assets, bad kinds, bounds, unknown keys', async () => {
   const a = await gen(); const good = bound('narration', a); const code = async (r, lo = LO) => { try { await validateMix(r, lo); return 'OK'; } catch (e) { return e.code; } };
-  assert.equal(await code({ narration: good, duration_seconds: 3 }), 'OK'); assert.equal(await code({ narration: { audio: a }, duration_seconds: 3 }), 'AUDIO_LICENCE_REQUIRED'); assert.equal(await code({ narration: good, duration_seconds: 3 }, { now: NOW, resolver }), 'AUDIO_LICENCE_FIXTURE_NOT_ALLOWED');
-  assert.equal(await code({ narration: good, duration_seconds: 3 }, { allowFixture: true, now: NOW }), 'AUDIO_LICENCE_RESOLVER_REQUIRED', 'no resolver: fail closed even for a well-formed record');
-  assert.equal(await code({ music: bound('music', a, { proof_ref: 'fixture:expired-001', term: { start: '2025-01-01', end: '2025-12-31' } }), duration_seconds: 3 }), 'AUDIO_LICENCE_EXPIRED'); assert.equal(await code({ narration: { audio: Buffer.from('not audio, but long enough to look like a file ........'), licence: lic() }, duration_seconds: 3 }), 'AUDIO_MIX_INPUT_INVALID');
-  const b = await gen({ text: 'Other bytes' }); assert.equal(await code({ narration: { audio: b, licence: good.licence }, duration_seconds: 3 }), 'AUDIO_LICENCE_ASSET_MISMATCH', 'licence of A attached to the bytes of B');
-  for (const bad of [null, {}, { duration_seconds: 3 }, { narration: good }, { narration: good, duration_seconds: 0 }, { narration: good, duration_seconds: 61 }, { narration: good, duration_seconds: NaN }, { narration: good, duration_seconds: 3, extra: 1 }, { narration: { ...good, path: '/etc/passwd' }, duration_seconds: 3 }, { narration: good, music_gain_db: 5, duration_seconds: 3 }, { narration: good, duck: 'yes', duration_seconds: 3 },
-    { sfx: Array.from({ length: 5 }, () => ({ ...good, start_seconds: 0 })), duration_seconds: 3 }, { sfx: [{ ...good, start_seconds: 9 }], duration_seconds: 3 }, { sfx: 'x', duration_seconds: 3 }]) assert.equal(await code(bad), 'AUDIO_MIX_INVALID', JSON.stringify(bad && Object.keys(bad)));
-  const sfx = bound('sfx', a); const music = bound('music', a); const plan = await validateMix({ narration: good, music, sfx: [{ ...sfx, start_seconds: 1.5 }], duration_seconds: 3 }, LO); const args = buildMixArgs(plan, { inputs: ['/in/in-0.wav', '/in/in-1.wav', '/in/in-2.wav'], output: '/out/output.wav' }), j = args.join(' ');
+  assert.equal(await code({ narration: good, duration_seconds: 3, usage: USE }), 'OK'); assert.equal(await code({ narration: { audio: a }, duration_seconds: 3, usage: USE }), 'AUDIO_LICENCE_REQUIRED'); assert.equal(await code({ narration: good, duration_seconds: 3, usage: USE }, { now: NOW, resolver }), 'AUDIO_LICENCE_FIXTURE_NOT_ALLOWED');
+  assert.equal(await code({ narration: good, duration_seconds: 3, usage: USE }, { allowFixture: true, now: NOW }), 'AUDIO_LICENCE_RESOLVER_REQUIRED', 'no resolver: fail closed even for a well-formed record');
+  assert.equal(await code({ music: bound('music', a, { proof_ref: 'fixture:expired-001', term: { start: '2025-01-01', end: '2025-12-31' } }), duration_seconds: 3, usage: USE }), 'AUDIO_LICENCE_EXPIRED'); assert.equal(await code({ narration: { audio: Buffer.from('not audio, but long enough to look like a file ........'), licence: lic() }, duration_seconds: 3, usage: USE }), 'AUDIO_MIX_INPUT_INVALID');
+  const b = await gen({ text: 'Other bytes' }); assert.equal(await code({ narration: { audio: b, licence: good.licence }, duration_seconds: 3, usage: USE }), 'AUDIO_LICENCE_ASSET_MISMATCH', 'licence of A attached to the bytes of B');
+  for (const bad of [null, {}, { duration_seconds: 3, usage: USE }, { narration: good }, { narration: good, duration_seconds: 0 }, { narration: good, duration_seconds: 61 }, { narration: good, duration_seconds: NaN }, { narration: good, duration_seconds: 3, extra: 1 }, { narration: { ...good, path: '/etc/passwd' }, duration_seconds: 3, usage: USE }, { narration: good, music_gain_db: 5, duration_seconds: 3, usage: USE }, { narration: good, duck: 'yes', duration_seconds: 3, usage: USE },
+    { sfx: Array.from({ length: 5 }, () => ({ ...good, start_seconds: 0 })), duration_seconds: 3, usage: USE }, { sfx: [{ ...good, start_seconds: 9 }], duration_seconds: 3, usage: USE }, { sfx: 'x', duration_seconds: 3, usage: USE }]) assert.equal(await code(bad), 'AUDIO_MIX_INVALID', JSON.stringify(bad && Object.keys(bad)));
+  const sfx = bound('sfx', a); const music = bound('music', a); const plan = await validateMix({ narration: good, music, sfx: [{ ...sfx, start_seconds: 1.5 }], duration_seconds: 3, usage: USE }, LO); const args = buildMixArgs(plan, { inputs: ['/in/in-0.wav', '/in/in-1.wav', '/in/in-2.wav'], output: '/out/output.wav' }), j = args.join(' ');
   assert.equal(plan.stems[0].sha256, sha(a)); assert.equal(plan.stems[0].licence.asset_sha256, sha(a));
   assert.match(j, /sidechaincompress/); assert.match(j, /adelay=1500\|1500/); assert.match(j, /loudnorm=I=-16:TP=-1.5/); assert.match(j, /-protocol_whitelist file/); assert.match(j, /-format_whitelist wav,mp3/); assert.equal(args.filter((x) => x === '-i').length, 3); assert.ok(args.every((x) => typeof x === 'string'));
-  await assert.rejects(new AudioMixer({ ...local(), ...MO() }).mix({ narration: { audio: a }, duration_seconds: 3 }), (e) => e.code === 'AUDIO_LICENCE_REQUIRED');
-  await assert.rejects(new AudioMixer({ ...local(), licenceOptions: { allowFixture: true, now: NOW } }).mix({ narration: good, duration_seconds: 3 }), (e) => e.code === 'AUDIO_LICENCE_RESOLVER_REQUIRED' && e.status === 503);
+  await assert.rejects(new AudioMixer({ ...local(), ...MO() }).mix({ narration: { audio: a }, duration_seconds: 3, usage: USE }), (e) => e.code === 'AUDIO_LICENCE_REQUIRED');
+  await assert.rejects(new AudioMixer({ ...local(), licenceOptions: { allowFixture: true, now: NOW } }).mix({ narration: good, duration_seconds: 3, usage: USE }), (e) => e.code === 'AUDIO_LICENCE_RESOLVER_REQUIRED' && e.status === 503);
   assert.throws(() => new AudioMixer({ ...local(), licenceResolver: 'x' }), /RESOLVER_INVALID/);
 });
 function fakeSpawn(handler) { return () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => setImmediate(() => c.emit('close', null)); setImmediate(() => handler(c)); return c; }; }
@@ -110,7 +112,7 @@ test('spawn fakes (test-only local runner): tool failure and garbage fail closed
   await assert.rejects(new AudioInspector(mk((c) => c.emit('close', 1))).inspect(a), (e) => e.code === 'AUDIO_INPUT_INVALID'); await assert.rejects(new AudioInspector(mk((c) => { c.stdout.emit('data', 'not json'); c.emit('close', 0); })).inspect(a), (e) => e.code === 'AUDIO_INPUT_INVALID');
   await assert.rejects(new AudioInspector(mk((c) => { c.stdout.emit('data', JSON.stringify({ streams: [{ codec_type: 'audio' }, { codec_type: 'video' }], format: { duration: '1' } })); c.emit('close', 0); })).inspect(a), (e) => e.code === 'AUDIO_INPUT_INVALID');
   for (const bad of [Buffer.alloc(0), Buffer.from('x'.repeat(100)), null, Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WAVE'), Buffer.alloc(9 * 1024 * 1024)])]) await assert.rejects(new AudioInspector(local()).inspect(bad), (e) => e.code === 'AUDIO_INPUT_INVALID');
-  const m = (h, o) => new AudioMixer({ ...mk(h, o), ...MO() }); const body = { narration: bound('narration', a), duration_seconds: 3 };
+  const m = (h, o) => new AudioMixer({ ...mk(h, o), ...MO() }); const body = { narration: bound('narration', a), duration_seconds: 3, usage: USE };
   await assert.rejects(m((c) => c.emit('close', 127)).mix(body), (e) => e.code === 'AUDIO_SANDBOX_UNAVAILABLE'); await assert.rejects(m((c) => c.emit('close', 1)).mix(body), (e) => e.code === 'AUDIO_MIX_FAILED'); await assert.rejects(m((c) => c.emit('close', 0)).mix(body), (e) => e.code === 'AUDIO_MIX_OUTPUT_INVALID');
   const slow = m(() => {}, { timeoutMs: 20 }); await assert.rejects(slow.mix(body), (e) => e.code === 'AUDIO_MIX_FAILED'); assert.equal(slow.active, 0);
   const busy = m((c) => setTimeout(() => c.emit('close', 1), 50), { maxConcurrent: 1 }); const first = busy.mix(body).catch(() => {}); await new Promise((r) => setTimeout(r, 10)); await assert.rejects(busy.mix(body), (e) => e.code === 'AUDIO_MIXER_BUSY'); await first;
@@ -122,7 +124,7 @@ const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-d2-audio-')); test.aft
 const tool = (name, body) => { const f = path.join(stubDir, name); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); return f; };
 const PASS = 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"'; const prl = tool('prlimit', PASS);
 test('bubblewrap path goes through the C1 helper: a setup failure line is unavailable (503); the same text printed later or over several lines by the tool is NOT; a runaway writer is killed by the output watcher', async () => {
-  const a = await gen(); const body = () => ({ narration: bound('narration', a), duration_seconds: 3 }); const bw = (script) => tool(`bwrap-${Math.random().toString(36).slice(2)}`, script);
+  const a = await gen(); const body = () => ({ narration: bound('narration', a), duration_seconds: 3, usage: USE }); const bw = (script) => tool(`bwrap-${Math.random().toString(36).slice(2)}`, script);
   const mixer = (script, o = {}) => new AudioMixer({ bwrap: bw(script), prlimit: prl, ...MO(), ...o });
   await assert.rejects(mixer('echo "bwrap: No permissions to create new namespace" >&2; exit 1').mix(body()), (e) => e.code === 'AUDIO_SANDBOX_UNAVAILABLE' && e.status === 503);
   await assert.rejects(mixer('echo "ffmpeg failed" >&2; echo "bwrap: pretend" >&2; exit 1').mix(body()), (e) => e.code === 'AUDIO_MIX_FAILED', 'hostile tool text later in stderr cannot force a retryable unavailable');
@@ -151,28 +153,28 @@ test('real ffprobe/ffmpeg (test-only local isolation): inspection reports durati
 });
 test('real mix (test-only local isolation): narration + music + sfx become one 48 kHz stereo WAV at the requested duration, loudness-normalised, music ducked under speech', { skip: !have }, async () => {
   const narration = bound('narration', await gen({ duration_seconds: 3 })), music = bound('music', await gen({ kind: 'music', duration_seconds: 6 })), sfx = { ...bound('sfx', await gen({ kind: 'sfx', duration_seconds: 1 })), start_seconds: 3.5 };
-  const mixer = new AudioMixer({ ...local(), ...MO() }); const r = await mixer.mix({ narration, music, sfx: [sfx], duration_seconds: 5 });
+  const mixer = new AudioMixer({ ...local(), ...MO() }); const r = await mixer.mix({ narration, music, sfx: [sfx], duration_seconds: 5, usage: USE });
   assert.equal(audioKind(r.audio), 'wav'); assert.equal(r.report.ok, true); assert.equal(r.report.facts.sample_rate, 48000); assert.equal(r.report.facts.channels, 2); assert.ok(Math.abs(r.report.facts.duration_seconds - 5) <= 0.15); assert.ok(Math.abs(r.report.facts.integrated_lufs + 16) <= 3, String(r.report.facts.integrated_lufs)); assert.ok(r.report.facts.true_peak_dbfs <= -0.5);
-  const solo = await mixer.mix({ narration, duration_seconds: 3 }); assert.ok(Math.abs(solo.report.facts.duration_seconds - 3) <= 0.15); assert.ok(Math.abs(solo.report.facts.integrated_lufs + 16) <= 3);
-  const again = await mixer.mix({ narration, music, sfx: [sfx], duration_seconds: 5 }); assert.equal(again.audio.length, r.audio.length);
-  await assert.rejects(mixer.mix({ narration: { audio: await gen({ text: 'Unlicensed other bytes' }), licence: narration.licence }, duration_seconds: 3 }), (e) => e.code === 'AUDIO_LICENCE_ASSET_MISMATCH');
+  const solo = await mixer.mix({ narration, duration_seconds: 3, usage: USE }); assert.ok(Math.abs(solo.report.facts.duration_seconds - 3) <= 0.15); assert.ok(Math.abs(solo.report.facts.integrated_lufs + 16) <= 3);
+  const again = await mixer.mix({ narration, music, sfx: [sfx], duration_seconds: 5, usage: USE }); assert.equal(again.audio.length, r.audio.length);
+  await assert.rejects(mixer.mix({ narration: { audio: await gen({ text: 'Unlicensed other bytes' }), licence: narration.licence }, duration_seconds: 3, usage: USE }), (e) => e.code === 'AUDIO_LICENCE_ASSET_MISMATCH');
 });
 test('bubblewrap mode (runs only where the sandbox is usable): the production path mixes and inspects inside the sandbox', { skip: !sandboxUsable }, async () => {
-  const narration = bound('narration', await gen({ duration_seconds: 3 })); const r = await new AudioMixer(MO()).mix({ narration, duration_seconds: 3 }); assert.equal(r.report.ok, true);
+  const narration = bound('narration', await gen({ duration_seconds: 3, usage: USE })); const r = await new AudioMixer(MO()).mix({ narration, duration_seconds: 3, usage: USE }); assert.equal(r.report.ok, true);
   assert.equal((await new AudioInspector().inspect(r.audio, { channels: 2 })).ok, true);
 });
 
 test('CD-3 read-once (review MINOR-1): a getter on `audio` (or on any field) cannot pass the 5 MiB limit with one value and deliver another; the plan holds private copies', async () => {
   const a = await gen(); const good = bound('narration', a); const big = Buffer.concat([a, Buffer.alloc(6 * 1024 * 1024)]);
   let reads = 0; const evil = { get audio() { reads += 1; return reads === 1 ? a : big; }, licence: good.licence };
-  await assert.rejects(validateMix({ narration: evil, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INVALID'); assert.equal(reads, 0, 'the accessor is never invoked');
-  await assert.rejects(validateMix({ narration: { audio: big, licence: { ...good.licence, asset_sha256: sha(big) } }, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INPUT_INVALID', 'over 5 MiB is refused');
-  let top = 0; await assert.rejects(validateMix({ get narration() { top += 1; return good; }, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INVALID'); assert.equal(top, 0);
-  const licGetter = { audio: a, get licence() { return good.licence; } }; await assert.rejects(validateMix({ narration: licGetter, duration_seconds: 3 }, LO), (e) => e.code === 'AUDIO_MIX_INVALID');
+  await assert.rejects(validateMix({ narration: evil, duration_seconds: 3, usage: USE }, LO), (e) => e.code === 'AUDIO_MIX_INVALID'); assert.equal(reads, 0, 'the accessor is never invoked');
+  await assert.rejects(validateMix({ narration: { audio: big, licence: { ...good.licence, asset_sha256: sha(big) } }, duration_seconds: 3, usage: USE }, LO), (e) => e.code === 'AUDIO_MIX_INPUT_INVALID', 'over 5 MiB is refused');
+  let top = 0; await assert.rejects(validateMix({ get narration() { top += 1; return good; }, duration_seconds: 3, usage: USE }, LO), (e) => e.code === 'AUDIO_MIX_INVALID'); assert.equal(top, 0);
+  const licGetter = { audio: a, get licence() { return good.licence; } }; await assert.rejects(validateMix({ narration: licGetter, duration_seconds: 3, usage: USE }, LO), (e) => e.code === 'AUDIO_MIX_INVALID');
   // a Proxy is read through ordinary data-property descriptors exactly once per key
-  const gets = []; const px = new Proxy({ audio: a, licence: good.licence }, { get(t, k) { gets.push(k); return t[k]; } }); const plan = await validateMix({ narration: px, duration_seconds: 3 }, LO); assert.deepEqual(gets, []);
+  const gets = []; const px = new Proxy({ audio: a, licence: good.licence }, { get(t, k) { gets.push(k); return t[k]; } }); const plan = await validateMix({ narration: px, duration_seconds: 3, usage: USE }, LO); assert.deepEqual(gets, []);
   // mutation of the caller's buffer after validation does not reach the stem bytes (the SHA-256 and the mixed bytes are the same private copy)
-  const mut = Buffer.from(a); const it = bound('music', mut); const p2 = await validateMix({ music: it, duration_seconds: 3 }, LO); mut[100] ^= 0xff; assert.notEqual(p2.stems[0].bytes, mut); assert.equal(sha(p2.stems[0].bytes), p2.stems[0].sha256); assert.ok(plan.stems.length === 1);
+  const mut = Buffer.from(a); const it = bound('music', mut); const p2 = await validateMix({ music: it, duration_seconds: 3, usage: USE }, LO); mut[100] ^= 0xff; assert.notEqual(p2.stems[0].bytes, mut); assert.equal(sha(p2.stems[0].bytes), p2.stems[0].sha256); assert.ok(plan.stems.length === 1);
   // resolveAssetLicence called directly reads each property of the asset once and refuses an accessor licence / resolver result
   let kr = 0; const direct = { get kind() { kr += 1; return kr === 1 ? 'music' : 'sfx'; }, audio: a, licence: bound('music', a).licence }; await resolveAssetLicence(direct, LO).catch(() => {}); assert.equal(kr, 1);
   await assert.rejects(resolveAssetLicence({ kind: 'music', audio: a, licence: { ...good.licence, get proof_ref() { return 'fixture:synthetic-001'; } } }, LO), (e) => e.code === 'AUDIO_LICENCE_INVALID');
@@ -181,7 +183,7 @@ test('CD-3 read-once (review MINOR-1): a getter on `audio` (or on any field) can
 test('CD-3 production licence-resolver hook: only a stored-metadata resolver is accepted under NODE_ENV=production; the echo double is test-only and refused there', async () => {
   const { createStoredMetadataResolver, isStoredMetadataResolver, assertProductionLicenceResolver, createEchoResolverForTests } = require('../src/media/audioLicence');
   const a = await gen(); const item = bound('music', a); const prev = process.env.NODE_ENV;
-  const code = async (r, o = {}) => { try { await resolveAssetLicence(item_(r), { now: NOW, ...o }); return 'OK'; } catch (e) { return e.code || e.message; } };
+  const code = async (r, o = {}) => { try { await resolveAssetLicence(item_(r), { now: NOW, usage: UREQ, ...o }); return 'OK'; } catch (e) { return e.code || e.message; } };
   const item_ = (r) => ({ kind: 'music', audio: a, licence: item.licence, _r: r });
   try {
     delete process.env.NODE_ENV;
@@ -204,6 +206,6 @@ test('CD-3 production licence-resolver hook: only a stored-metadata resolver is 
     // a stored-metadata resolver is accepted in production; a 'fixture' record is still refused because allowFixture is off
     assert.equal(await code(stored, { resolver: stored }), 'AUDIO_LICENCE_FIXTURE_NOT_ALLOWED');
     const real = bound('music', a, { licence_type: 'licensed_commercial', proof_ref: 'LIC:prod-0001', licensor: 'Example Music Ltd' }); const st2 = createStoredMetadataResolver({ load: async () => real.licence });
-    assert.equal((await resolveAssetLicence({ kind: 'music', audio: a, licence: real.licence }, { now: NOW, resolver: st2 })).licence.licence_type, 'licensed_commercial');
+    assert.equal((await resolveAssetLicence({ kind: 'music', audio: a, licence: real.licence }, { now: NOW, resolver: st2, usage: UREQ })).licence.licence_type, 'licensed_commercial');
   } finally { if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev; }
 });
