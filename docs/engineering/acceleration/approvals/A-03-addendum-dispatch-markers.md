@@ -20,3 +20,11 @@ Nothing mounts the ledger or the reconciler. `productionComposition` is unchange
 
 ## 4. Stop conditions
 The preflight finds an existing `generation_dispatch_markers`; any earlier unapplied migration; row counts change on other tables; any role other than the owner can read or write the table.
+
+## Amendment (BG-ACC-04): `result_ref` length 1000
+
+The real Veo adapter accepts operation names of 205+ characters and the video schema allows `provider_job_id` up to 1000. The draft migration `20261210090000_create_generation_dispatch_markers.sql` therefore constrains `result_ref` to `length between 1 and 1000` (was 200); `job_id` and `generation_id` stay at 200. Application validation (`REF` in `src/generation-billing/dispatch.js`) uses the same 1..1000 range and never truncates: an out-of-range or malformed reference is stored as null and recovery fails closed (reconciliation required, credits retained).
+
+Target-schema state is NOT assumed. Before applying item 7 the operator must record whether `generation_dispatch_markers` already exists in the target:
+- Not present (expected: the migration is an unapproved draft): apply the updated draft as written.
+- Present with the 200 constraint: do not apply the draft; a separately approved additive migration is required (`alter table ... drop constraint ...; add constraint ... check (result_ref is null or length(result_ref) between 1 and 1000)`). Not drafted or approved here.

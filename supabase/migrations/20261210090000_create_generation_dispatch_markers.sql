@@ -22,7 +22,7 @@ create table public.generation_dispatch_markers(
  job_id text not null check(length(job_id) between 1 and 200),
  generation_id text not null check(length(generation_id) between 1 and 200),
  state text not null check(state in ('dispatching','accepted','rejected','ambiguous','resolving_generated','resolving_not_generated','resolved_generated','resolved_not_generated')),
- result_ref text check(result_ref is null or length(result_ref) between 1 and 200),
+ result_ref text check(result_ref is null or length(result_ref) between 1 and 1000),
  evidence_ref text check(evidence_ref is null or length(evidence_ref) between 1 and 128),
  created_at timestamptz not null default now(),
  updated_at timestamptz not null default now(),
