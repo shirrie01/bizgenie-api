@@ -104,6 +104,63 @@ jobs:
           node --check index.js
           find src test -type f -name '*.js' -print0 | xargs -0 -n1 node --check
 
+  pg17-migration-rehearsal:
+    name: PostgreSQL 17 migration rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run full-chain migration rehearsal (every file in order, loopback service container, synthetic data)
+        shell: bash
+        run: |
+          mkdir -p artifacts/pg17
+          psql "$TEST_DATABASE_URL" -tAc "select version()" | tee artifacts/pg17/server-version.txt
+          grep -q "PostgreSQL 17" artifacts/pg17/server-version.txt
+          node scripts/rehearse-migrations.js | tee artifacts/pg17/rehearsal.json
+          node -e "const r=require('./artifacts/pg17/rehearsal.json');if(!r.ok||!r.pg17_rehearsal){console.error('rehearsal failed');process.exit(1)};console.log('migrations covered:',r.migrations,'last:',r.last_migration,'chain sha256:',r.migration_chain_sha256)"
+          # re-runnable: a second run against the same server must give the same verdict
+          node scripts/rehearse-migrations.js >/dev/null
+
+      - name: Run PG17-gated rehearsal tests
+        run: node --test test/acc02-d-pg17-rehearsal.test.js
+
+      - name: Upload rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg17-migration-rehearsal
+          path: artifacts/pg17/*
+          if-no-files-found: warn
+
   container-artifacts:
     name: Node 22 Docker and Buildpack artifact checks
     runs-on: ubuntu-latest
