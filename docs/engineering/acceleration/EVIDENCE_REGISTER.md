@@ -42,3 +42,8 @@ R2 majors M-C1 (reference_only release), M-B1 (forgeable evidence), M-B2 (unboun
 
 ## Outstanding gates carried into the freeze
 Exact-head independent (Codex) review of every lane; WEB #100 premium-browser and Cloudflare Pages failures; PostgreSQL 17 full migration rehearsal (drafts `20261204090000`, `20261205090000`, `20261206090000`); production evaluator and licence-resolver wiring; evidence expiry; reference expiry sweeper and ingest-path decision; Cloud Run runtime evidence (packet A-01); all founder policy decisions listed above.
+
+## integration/acc-02 (post-freeze, FD lanes A–D merged)
+- Frozen candidate unchanged: code 7b8892b4d919968c02a0ef615f47b9bd29ce1d59.
+- acc-02 CODE head 6b8765b84a2a77e7b124f42127251bac07f3e4f2: local `npm test` 1762 tests, 1750 pass, 0 fail, 12 skipped; journey PASS; 16/16 mutations; PG17.12 full-chain rehearsal ok:true (see REMAINING_DEFECTS 8). Hosted CI dispatched run 47006413949 on this head (result recorded separately once observed).
+- Any later documentation-only commit carries no CI claim. Lane B-2 PR #304 head 884ac2ff (auto PR run 47004802405 success) is an ancestor of this head. No Codex verdict exists on these lanes; Claude reviews are not independent acceptance.
