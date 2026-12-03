@@ -19,7 +19,7 @@ if (/supabase|pooler|amazonaws|azure|googleapis|neon\.tech/i.test(url) || /supab
 
 const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
 const NEW = files.filter((f) => f >= "20261031000000");               // this branch's additive migrations
-const DESTRUCTIVE = /\b(drop\s+table|truncate|delete\s+from|drop\s+column|drop\s+schema)\b/i;
+const DESTRUCTIVE = /\b(drop\s+table|(?<!before\s)truncate(?!\s+on\b)|delete\s+from|drop\s+column|drop\s+schema)\b/i; // 'before truncate on' is a guard trigger, not a truncation
 
 (async () => {
   const admin = new Pool({ connectionString: url, max: 1 });

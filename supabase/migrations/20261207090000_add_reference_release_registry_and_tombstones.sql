@@ -43,6 +43,8 @@ create table if not exists public.media_asset_release_provenance (
 );
 create trigger media_asset_release_provenance_append_only before update or delete on public.media_asset_release_provenance
   for each row execute function public.protect_append_only_lifecycle_rows();
+create trigger media_asset_release_provenance_no_truncate before truncate on public.media_asset_release_provenance
+  for each statement execute function public.protect_append_only_lifecycle_rows();
 
 -- The path list is now the registry, not a hard-coded check. Existing flagged rows (only 'platform_reference_ingest' was allowed) satisfy the FK.
 alter table public.media_assets drop constraint if exists media_assets_internal_release_path_chk;
@@ -85,6 +87,8 @@ create table if not exists public.reference_deletion_tombstones (
 create index if not exists reference_deletion_tombstones_tenant_idx on public.reference_deletion_tombstones (tenant_id, deleted_at);
 create trigger reference_deletion_tombstones_append_only before update or delete on public.reference_deletion_tombstones
   for each row execute function public.protect_append_only_lifecycle_rows();
+create trigger reference_deletion_tombstones_no_truncate before truncate on public.reference_deletion_tombstones
+  for each statement execute function public.protect_append_only_lifecycle_rows();
 
 alter table public.media_release_paths enable row level security;
 alter table public.media_asset_release_provenance enable row level security;
