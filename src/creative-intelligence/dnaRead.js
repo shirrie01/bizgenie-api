@@ -31,4 +31,25 @@ const dnaListBody = z.object({
   next_cursor: z.string().uuid().nullable(),
 }).strict();
 
-module.exports = { projectDnaReadRow, dnaListBody };
+// Lenient public projection for read paths that embed a stored DNA payload (experiment evaluations, creative jobs): returns the public plan, or null when the stored
+// payload is absent or does not validate (fail closed: nothing unvalidated is ever returned).
+function publicDnaPayload(payload) {
+  if (payload === null || payload === undefined) return null;
+  try {
+    const { treatment_ref, ...plan } = z.object(DnaPlanRecord.shape).strip().parse(payload);
+    return publicPlan.parse(DnaPlanRecord.parse(treatment_ref ? { ...plan, treatment_ref } : plan));
+  } catch { return null; }
+}
+// Sanitises an experiment evaluation result: every arm's embedded DNA goes through the public projection. Works on freshly built and on previously stored evaluations.
+function publicEvaluation(evaluation) {
+  if (!evaluation || typeof evaluation !== 'object' || !Array.isArray(evaluation.arms)) return evaluation ?? null;
+  return { ...evaluation, arms: evaluation.arms.map((arm) => (arm && typeof arm === 'object' ? { ...arm, dna: publicDnaPayload(arm.dna) } : arm)) };
+}
+
+// Stored recommendation payloads copied `arms` (with raw DNA) from evaluations written before the public projection existed. Applied on every read of such a payload.
+function publicRecommendationPayload(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.arms)) return payload ?? null;
+  return { ...payload, arms: publicEvaluation(payload).arms };
+}
+
+module.exports = { projectDnaReadRow, dnaListBody, publicDnaPayload, publicEvaluation, publicRecommendationPayload };
