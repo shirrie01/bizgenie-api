@@ -394,7 +394,7 @@ class InMemoryBillingRepository extends BillingRepository {
     return copy(entry);
   }
 
-  appendLocked(account, input) {
+  appendLocked(account, input, { requireFresh = false } = {}) {
     const intent_hash = hashIntent({
       ...input,
       account_id: account.account_id,
@@ -405,7 +405,10 @@ class InMemoryBillingRepository extends BillingRepository {
       input.idempotency_key,
       intent_hash
     );
-    if (replay) return replay;
+    if (replay) {
+      if (requireFresh) throw new DuplicateFinancialEffectError();
+      return replay;
+    }
 
     const logicalKey = logicalKeyFor(input);
     if (
@@ -461,7 +464,7 @@ class InMemoryBillingRepository extends BillingRepository {
     );
   }
 
-  async createReservation({ execution_class, ...input }) {
+  async createReservation({ execution_class, ...input }, { requireFresh = false } = {}) {
     const account = this.requireAccount(input.tenant_id);
     return this.withAccountLock(account.account_id, () => {
       const reservation = this.appendLocked(account, {
@@ -469,7 +472,7 @@ class InMemoryBillingRepository extends BillingRepository {
         entry_type: "reservation",
         balance_delta: 0,
         reserved_delta: input.amount,
-      });
+      }, { requireFresh });
       if (execution_class) {
         const existing = this.reservationExecutionClasses.get(
           reservation.ledger_entry_id

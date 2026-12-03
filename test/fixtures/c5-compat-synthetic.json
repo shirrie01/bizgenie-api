@@ -1,0 +1,20 @@
+{
+  "now": "2026-12-04T10:00:00Z",
+  "intakes": [
+    { "intake_id": "i-legacy-1", "tenant_id": "tenant_a", "state": "ready" },
+    { "intake_id": "i-legacy-2", "tenant_id": "tenant_a", "state": "ready" },
+    { "intake_id": "i-declared-ok", "tenant_id": "tenant_a", "state": "ready", "rights_basis": "owned", "use_scope": "brand_asset", "people_present": false },
+    { "intake_id": "i-ref-only", "tenant_id": "tenant_a", "state": "ready", "rights_basis": "reference_only", "use_scope": "reference_only", "people_present": false },
+    { "intake_id": "i-expired", "tenant_id": "tenant_b", "state": "ready", "rights_basis": "owned", "use_scope": "brand_asset", "people_present": false, "expires_at": "2026-12-04T10:00:00Z" },
+    { "intake_id": "i-people-no-consent", "tenant_id": "tenant_b", "state": "ready", "rights_basis": "licensed", "use_scope": "brand_asset", "people_present": true },
+    { "intake_id": "i-undeclared-people", "tenant_id": "tenant_b", "state": "ready", "rights_basis": "owned" },
+    { "intake_id": "i-revoked", "tenant_id": "tenant_b", "state": "revoked" },
+    { "intake_id": "i-unknown-scope", "tenant_id": "tenant_b", "state": "ready", "use_scope": "whatever" },
+    { "intake_id": "i-no-tenant", "state": "ready" }
+  ],
+  "assets_without_intake": [
+    { "asset_id": "a-generated", "tenant_id": "tenant_a", "source_kind": "generated" },
+    { "asset_id": "a-reference-no-intake", "tenant_id": "tenant_a", "source_kind": "reference" },
+    { "asset_id": "a-internal", "tenant_id": "tenant_a", "source_kind": "reference", "internal_release_path": "platform_reference_ingest" }
+  ]
+}

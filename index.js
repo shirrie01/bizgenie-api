@@ -7,6 +7,7 @@ console.log(`🚀 ${brandingConfig.marketingStrings.apiBooting}`);
 
 const express = require("express");
 const { privateResponse } = require("./src/authentication/privateResponse");
+const { mountAssurance } = require("./src/assurance/mount");
 const {
   AuthorizationService,
   InMemoryAuthorizationRepository,
@@ -818,6 +819,8 @@ async function createProductionApp({ env = process.env, logger = console } = {})
   const servicePrincipalVerifier = createServiceCredentialVerifierFromEnv({
     env,
   });
+  // BG-ACC-02: compose (never enable) the assurance safeguards; no deps are injected, so every unapproved component stays closed. Not passed to createApp.
+  const assurance = mountAssurance({ env, logger });
   return {
     app: createApp({
       authorizationRepository,
@@ -874,6 +877,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     media,
     premium,
     servicePrincipalVerifier,
+    assurance,
     stripeSubscriptionService: stripe.stripeSubscriptionService,
     stripe,
     paidBetaCaptureRepository: paidBeta.repository,

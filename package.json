@@ -17,6 +17,7 @@
     "staging:preflight": "node scripts/staging/preflight.js",
     "staging:selftest": "node scripts/staging/toolchain-selftest.js",
     "migrations:rehearse": "node scripts/rehearse-migrations.js",
+    "migrations:rehearse:pg17": "node scripts/pg17/run-local.js",
     "test:customer-contracts": "node --test --test-name-pattern=\"versioned customer contract\" test/generation-quotes.integration.test.js",
     "staging:acceptance": "node scripts/staging/acceptance.js",
     "start:studio-bridge": "node scripts/staging/studio-bridge.js",

@@ -10,7 +10,7 @@ const { scenario, content, NOW } = require("./helpers/campaign-regressions");
 
 async function referenceFlow(kind, { jobBrand = "brand_a", requestBrand = "brand_a", assetPatch = {}, videoMode = "input_image" } = {}) {
   const assetId = randomUUID();
-  const repository = new InMemoryMediaAssetRepository();
+  const repository = require("./helpers/acc02-stamp").autoStamp(new InMemoryMediaAssetRepository());
   await repository.create({ asset_id: assetId, tenant_id: "tenant_a", project_id: "project_a", brand_id: "brand_a", source_kind: "reference", media_kind: "image",
     storage_bucket: "private-test-media", storage_key: objectKey({ tenantId: "tenant_a", projectId: "project_a", mediaKind: "image", assetId, extension: "png" }), mime_type: "image/png",
     allowed_uses: ["image.generate.reference", "video.generate.reference", "campaign.preview"], status: "active", internal_release_path: "platform_reference_ingest", created_at: NOW, ...assetPatch });

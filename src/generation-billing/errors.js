@@ -37,6 +37,16 @@ class GenerationBillingAuthorityError extends GenerationBillingError {
   }
 }
 
+// The generation may already have been dispatched (or its outcome is unknown). Credits stay reserved and a retry must not dispatch again.
+// `jobId` is the billing/generation-job id; `generationId` is the provider-facing generation id when it differs (e.g. the video generation record the client can GET).
+class GenerationReconciliationRequiredError extends GenerationBillingError {
+  constructor({ jobId = null, generationId = null } = {}) {
+    super(409, "GENERATION_RECONCILIATION_REQUIRED", "Check the original generation before retrying");
+    this.job_id = typeof jobId === "string" ? jobId : null;
+    this.generation_id = typeof generationId === "string" ? generationId : this.job_id;
+  }
+}
+
 function responseBody(error, kind) {
   const body = {
     status: "failed",
@@ -46,6 +56,10 @@ function responseBody(error, kind) {
     },
   };
 
+  if (error instanceof GenerationReconciliationRequiredError && error.generation_id) {
+    body.error.generation_id = error.generation_id;
+    if (error.job_id && error.job_id !== error.generation_id) body.error.job_id = error.job_id;
+  }
   if (kind === "script") body.script_body = "";
   if (kind === "image") body.media = null;
   if (kind === "video") body.video = null;
@@ -61,6 +75,7 @@ function sendGenerationBillingError(error, res, { kind }) {
 module.exports = {
   GenerationBillingAuthorityError,
   GenerationBillingError,
+  GenerationReconciliationRequiredError,
   GenerationBillingUnavailableError,
   GenerationCreditsUnavailableError,
   sendGenerationBillingError,

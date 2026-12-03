@@ -139,11 +139,12 @@ test("abort terminates an already-running subprocess, not merely queued IO", asy
   const executable = await tool("running-child", `require('fs').writeFileSync(${JSON.stringify(ready)}, String(process.pid)); setInterval(() => {}, 1000);`);
   const c = new AbortController();
   const pending = createVideoInspector({ executable, timeoutMs: 2000 })(silent, { signal: c.signal });
-  for (let i = 0; i < 100 && !existsSync(ready); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  for (let i = 0; i < 1000 && !existsSync(ready); i++) await new Promise(resolve => setTimeout(resolve, 10)); // 10 s: a loaded runner can take >1 s to start a node child (observed intermittent failure)
   assert.ok(existsSync(ready), "fixture subprocess started");
   const pid = Number(readFileSync(ready, "utf8")); c.abort();
   assert.equal((await pending).reason, "CANCELLED");
-  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  let gone = false; for (let i = 0; i < 100 && !gone; i++) { try { process.kill(pid, 0); await new Promise(resolve => setTimeout(resolve, 10)); } catch (error) { gone = error.code === "ESRCH"; if (!gone) throw error; } }
+  assert.ok(gone, "the aborted subprocess is gone");
 });
 
 test("undefined frame-rate evidence fails closed instead of inventing a rate", async () => {

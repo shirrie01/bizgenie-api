@@ -1,9 +1,12 @@
 -- SOURCE ONLY DRAFT (BG-ACCELERATION-01 lane B, contract C3). NOT APPLIED anywhere; founder approval and captain ordering are required before any shared database.
 -- Advisory creative-quality records, many per campaign revision. Append-only: the runtime role can select and insert, never update or delete.
 -- Policy version/digest are written by the server from server-owned configuration; this table is not a source of policy and never feeds back into one.
--- Rollback note (no down migration): before any customer data exists, `drop table public.creative_quality_records; drop function creative_quality_private.reject_mutation(); drop schema creative_quality_private;`
--- and optionally drop role bizgenie_creative_quality_runtime. After records exist, do not drop; supersede through a new migration.
--- Accepted risk (m-B4): the runtime select policy is using(true); tenant isolation is the composite FK plus full-tuple repository predicates. Do not grant this role to a login that serves tenant requests directly.
+-- ROLLBACK NOTE (no down migration). ORDER MATTERS and DROPPING THE TABLE IRREVERSIBLY DELETES EVERY QUALITY RECORD (export first; after real records exist do not drop, supersede through a new migration):
+--   1. drop table public.creative_quality_records;   (also removes its triggers, policies and indexes; 20261208 and 20261209 are dropped with it, so roll them back first only if you intend to keep the table)
+--   2. drop function creative_quality_private.reject_mutation();  3. drop schema creative_quality_private;
+--   4. To drop role bizgenie_creative_quality_runtime you MUST first `revoke usage on schema public from bizgenie_creative_quality_runtime;` (this migration grants it); otherwise DROP ROLE fails with 'cannot be dropped because some objects depend on it'.
+--      The role is cluster-global: drop it only if no other database uses it.
+-- Accepted risk (m-B4) SUPERSEDED by 20261209090000_scope_creative_quality_records_rls.sql, which replaces the using(true) policies with tenant-scoped ones. Applying 20261204 alone leaves using(true): do not apply it without 20261209, and never grant this role to a login that serves tenant requests directly.
 -- Requires public.campaign_revisions (campaign_revisions_owner_unique) from 20260903090000.
 begin;
 select pg_advisory_xact_lock(hashtextextended('creative-quality.schema.v1',0));

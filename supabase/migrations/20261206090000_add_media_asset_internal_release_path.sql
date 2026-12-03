@@ -3,8 +3,9 @@
 -- generation provider as a *.generate.reference. Nullable, no default, no data rewrite. Platform-generated assets (source_kind = 'generated')
 -- need no flag. Code reads this column through to_jsonb(a)->>'internal_release_path', so it stays valid (reads NULL = not flagged) before this
 -- migration is applied.
--- ROLLBACK NOTE: no down migration. To undo, drop the check constraint, restore protect_media_asset_authority() from
--- 20260924110000_add_reference_asset_brand_authority.sql, then drop the column.
+-- ROLLBACK NOTE (no down migration). ORDER MATTERS: (1) drop constraint media_assets_internal_release_path_chk; (2) RESTORE protect_media_asset_authority() from 20260924110000_add_reference_asset_brand_authority.sql
+--   BEFORE dropping the column (the replaced function references internal_release_path; dropping the column first makes every UPDATE on public.media_assets fail); (3) alter table public.media_assets drop column internal_release_path.
+--   Step 3 DISCARDS the approved-path flag on existing rows (irreversible; export first). Roll back 20261207 first if it is applied.
 begin;
 alter table public.media_assets add column if not exists internal_release_path text;
 alter table public.media_assets add constraint media_assets_internal_release_path_chk check (
