@@ -13,7 +13,9 @@ select version from supabase_migrations.schema_migrations order by version;
 -- 1.3 the A-03 objects: expected ABSENT before approval
 select to_regclass('public.creative_quality_records')            as quality_records,
        to_regclass('public.generation_dispatch_markers')         as dispatch_markers,
-       to_regclass('public.media_asset_release_paths')           as release_registry;   -- name per migration item 4; adjust if the file differs
+       to_regclass('public.media_release_paths')                 as release_paths,
+       to_regclass('public.media_asset_release_provenance')      as release_provenance,
+       to_regclass('public.reference_deletion_tombstones')       as tombstones;
 select nspname from pg_namespace where nspname = 'creative_quality_private';
 select rolname from pg_roles where rolname = 'bizgenie_creative_quality_runtime';
 -- 1.4 if dispatch_markers EXISTS: the result_ref constraint
@@ -25,7 +27,7 @@ select column_name from information_schema.columns where table_schema='public' a
 Compare 1.2 with `ls supabase/migrations` (46 files at #314). Record: first unapplied version, any version applied out of order, any version present in the target but not in the repository.
 
 **Decision gates**
-- All six objects in 1.3 absent and no out-of-order versions → proceed to Part 2.
+- All objects in 1.3 absent and no out-of-order versions → proceed to Part 2.
 - `generation_dispatch_markers` present with `length(result_ref) between 1 and 200` → item 7 as drafted must NOT be applied; a separately approved additive migration (drop/add the check at 1000) is required.
 - `creative_quality_records` present with the `using(true)` runtime policies → items 1 and 6 must be reconsidered together (6 replaces those policies).
 - Any unexpected object or drift → stop and escalate; do not "fix in place".
