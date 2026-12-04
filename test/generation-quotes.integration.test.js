@@ -92,6 +92,29 @@ const url=process.env.TEST_DATABASE_URL;
   // contrast: an unknown provider outcome is NOT released
   const u=await ready();let ucalls=0;const w2=new FencedGenerationWorker({quoteService:u.q,provider:{submit:async()=>{ucalls++;return {status:'unknown'};}}});const c2=await w2.claim(u.confirmed.job_id);const o2=await w2.run(c2);assert.equal(o2.status,'recovery_required');const held=await counts();assert.equal((held.find(x=>x.entry_type==='reservation_release')?.n||0),(after.find(x=>x.entry_type==='reservation_release')?.n||0));assert.equal(ucalls,1);
  });
+ it('BG-COST-ALLOCATION-20261204 monetary view: joins each absorbed allocation to its original provider-spend reservation; unknown retains bound; incomplete evidence fails closed',async()=>{
+  const {allocationFor,LocalOutputRejectedError}=require('../src/generation-quotes/localRejection');const {summarizeAbsorbedProviderCost,listAbsorbedCostAllocations,reservationId}=require('../src/generation-quotes/costAllocationMonitor');
+  const err=new LocalOutputRejectedError('STRATEGY_OUTPUT_REQUIRES_REVIEW',409,{stage:'strategy'});clock=new Date('2026-10-27T12:00:00Z');const since=clock;
+  async function reject(){const r=await ready();const provider={submit:async({idempotency_key,profile})=>({status:'failed',definitive:true,error_code:err.code,cost_allocation:allocationFor({error:err,calls:{returned:1,failed:0,outstanding:0},job:{job_id:idempotency_key,tenant_id:'tenant_a'},profile})})};const w=new FencedGenerationWorker({quoteService:r.q,provider});await w.run(await w.claim(r.confirmed.job_id));return r.confirmed.job_id;}
+  const hash='a'.repeat(64);const reserve=(job,state,{tenant='tenant_a',bound=700,actual=null,evidence=null,op='vertex.text.strategy'}={})=>pool.query("insert into provider_spend_reservations(id,tenant_id,operation,estimate_version,currency,policy_version,policy_hash,month,bound_minor,state,dispatch_token,actual_minor,evidence_ref) values($1,$2,$3,'e1','GBP','p1',$4,'2026-10-01',$5,$6,$7,$8,$9)",[reservationId(job,op),tenant,op,hash,bound,state,['reserved','cancelled'].includes(state)?null:randomUUID(),actual,evidence]);
+  await pool.query("insert into provider_spend_customers(tenant_id,customer_slot,active) values('tenant_a',1,true),('tenant_b',2,true) on conflict do nothing");
+  const j1=await reject(),j2=await reject(),j3=await reject(),j4=await reject();
+  // no reservation evidence at all: fail closed, never reported as zero cost
+  let m=await summarizeAbsorbedProviderCost({pool,since});assert.equal(m.length,1);assert.equal(m[0].rejections,4);assert.equal(m[0].incomplete,true);assert.equal(m[0].flagged,true);assert.equal(m[0].cap_accounted_minor,0);assert.deepEqual(m[0].incomplete_reasons,['RESERVATION_MISSING']);
+  await reserve(j1,'uncertain');await reserve(j2,'settled',{actual:420,evidence:'vertex.billing.export.1'});await reserve(j3,'dispatching',{bound:500});
+  const rows=await listAbsorbedCostAllocations({pool,since});const by=Object.fromEntries(rows.map(r=>[r.job_id,r]));
+  assert.equal(by[j1].cost_status,'estimated_exposure');assert.equal(by[j1].estimated_exposure_minor,700);assert.equal(by[j1].verified_actual_minor,null);assert.equal(by[j1].reservation_id,reservationId(j1,'vertex.text.strategy'));
+  assert.equal(by[j2].cost_status,'verified_actual');assert.equal(by[j2].verified_actual_minor,420);assert.equal(by[j2].evidence_ref,'vertex.billing.export.1');assert.equal(by[j3].cost_status,'estimated_exposure');assert.equal(by[j4].cost_status,'incomplete');assert.equal(by[j4].incomplete_reason,'RESERVATION_MISSING');
+  // cross-tenant reservation under the right id is refused as a mismatch, not counted
+  await reserve(j4,'uncertain',{tenant:'tenant_b'});assert.equal((await listAbsorbedCostAllocations({pool,since})).find(r=>r.job_id===j4).incomplete_reason,'RESERVATION_TENANT_MISMATCH');
+  await pool.query('delete from provider_spend_reservations where id=$1',[reservationId(j4,'vertex.text.strategy')]);await reserve(j4,'cancelled');assert.equal((await listAbsorbedCostAllocations({pool,since})).find(r=>r.job_id===j4).incomplete_reason,'RESERVATION_NOT_DISPATCHED');
+  await pool.query('delete from provider_spend_reservations where id=$1',[reservationId(j4,'vertex.text.strategy')]);await reserve(j4,'uncertain',{bound:300});
+  m=await summarizeAbsorbedProviderCost({pool,since});assert.equal(m[0].incomplete,false);assert.equal(m[0].cap_accounted_minor,700+700+500+300);assert.equal(m[0].verified_actual_minor,420);assert.equal(m[0].unverified_exposure_minor,700+500+300);assert.equal(m[0].unknown_outcomes,3);
+  // a settled row without evidence, or actual above bound, is incomplete, not verified
+  await pool.query("update provider_spend_reservations set evidence_ref=null where id=$1",[reservationId(j2,'vertex.text.strategy')]);assert.equal((await listAbsorbedCostAllocations({pool,since})).find(r=>r.job_id===j2).incomplete_reason,'SETTLED_EVIDENCE_INCOMPLETE');
+  assert.deepEqual(await summarizeAbsorbedProviderCost({pool,tenantId:'tenant_b',since}),[]);
+  assert.equal((await pool.query("select count(*)::int n from credit_ledger where entry_type='debit' and generation_id=any($1)",[[j1,j2,j3,j4]])).rows[0].n,0);
+ });
  it('durable text job survives reload, lists/polls, attaches atomically and never approves itself',async()=>{
   const {GenerationExecutionPolicy}=require('../src/generation-quotes/executionPolicy');const {ExistingTextGenerationAdapter}=require('../src/generation-quotes/textAdapter');const {PostgresGenerationJobRepository}=require('../src/generation-jobs');const {CreativeJobService}=require('../src/generation-quotes/jobs');
   const r=await ready(),policy=new GenerationExecutionPolicy({mode:'quoted_v1',quoteService:r.q});let calls=0;
