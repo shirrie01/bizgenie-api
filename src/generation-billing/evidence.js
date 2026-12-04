@@ -22,7 +22,8 @@ class EvidenceError extends Error { constructor(code) { super(code); this.name =
 const OUTCOMES = new Set(['generated', 'not_generated']);
 
 function derivedRef(provider, binding) {
-  const digest = createHash('sha256').update(JSON.stringify([binding.tenant_id, binding.job_id, binding.generation_id, binding.provider_operation_id, binding.outcome, binding.observed_at])).digest('hex').slice(0, 32);
+  // Proof identity is the claim itself (what was proven about which operation), NOT when it was observed: a fresh observation of the same fact, after a restart or an advancing clock, derives the same write-once ref.
+  const digest = createHash('sha256').update(JSON.stringify([binding.tenant_id, binding.job_id, binding.generation_id, binding.provider_operation_id, binding.outcome])).digest('hex').slice(0, 32);
   const ref = `${provider}:${digest}`; if (!EVIDENCE_REF.test(ref)) throw new EvidenceError('EVIDENCE_REF_INVALID'); return ref;
 }
 
@@ -49,10 +50,10 @@ function createEvidenceVerifier({ adapters, resolveProviderKey, now = () => new 
     if (!Number.isFinite(observed) || observed > t + MAX_FUTURE_SKEW_MS || t - observed > MAX_EVIDENCE_AGE_MS) reject('EVIDENCE_STALE_OR_INVALID_TIME', { provider_key: key });
     if (raw.tenant_id !== undefined && raw.tenant_id !== tenantId) reject('EVIDENCE_TENANT_MISMATCH', { provider_key: key });
     if (raw.job_id !== undefined && raw.job_id !== jobId) reject('EVIDENCE_JOB_MISMATCH', { provider_key: key });
-    const binding = { tenant_id: tenantId, job_id: jobId, generation_id: generationId, provider_operation_id: raw.provider_operation_id, outcome: raw.outcome, observed_at: new Date(observed).toISOString() };
+    const binding = { tenant_id: tenantId, job_id: jobId, generation_id: generationId, provider_operation_id: raw.provider_operation_id, outcome: raw.outcome };
     const evidence_ref = derivedRef(key, binding);
     emit({ decision: 'verified', tenant_id: tenantId, job_id: jobId, provider_key: key, outcome: raw.outcome, evidence_ref, provenance: raw.provenance });
-    return { verified: true, tenant_id: tenantId, job_id: jobId, outcome: raw.outcome, evidence_ref };
+    return { verified: true, tenant_id: tenantId, job_id: jobId, outcome: raw.outcome, evidence_ref, output_persisted: raw.output_persisted === true };
   };
 }
 
@@ -68,7 +69,9 @@ function createVeoEvidenceAdapter({ provider, loadRecord, now = () => new Date()
     if (!record || record.tenant_id !== tenantId || record.generation_job_id !== jobId || record.generation_id !== generationId) throw new EvidenceError('EVIDENCE_RECORD_MISMATCH');
     const polled = normalizePoll(await provider.poll({ provider_job_id: marker.result_ref, quality: record.quality, aspect_ratio: record.aspect_ratio, duration_seconds: record.duration_seconds, transaction_correlation_id: record.transaction_correlation_id }));
     if (polled.provider_job_id !== marker.result_ref) throw new EvidenceError('EVIDENCE_OPERATION_MISMATCH');
-    return { provider: polled.provider, provider_operation_id: polled.provider_job_id, outcome: polled.status === 'completed' ? 'generated' : 'unknown', observed_at: now().toISOString(), provenance: 'veo.fetch_predict_operation' };
+    return { provider: polled.provider, provider_operation_id: polled.provider_job_id, outcome: polled.status === 'completed' ? 'generated' : 'unknown', observed_at: now().toISOString(), provenance: 'veo.fetch_predict_operation',
+      // The provider reporting a finished operation is NOT proof that BizGenie persisted the output. Only a completed durable record with an asset, bound to this operation, counts.
+      output_persisted: record.status === 'completed' && !!record.asset && record.provider_job_id === marker.result_ref };
   };
 }
 

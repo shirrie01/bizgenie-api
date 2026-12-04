@@ -41,6 +41,7 @@ const requireTenant = (tenantId) => { if (typeof tenantId !== 'string' || tenant
 const resumeContext = new AsyncLocalStorage();
 const runAsResumed = (ledger, fn) => resumeContext.run({ ledger }, fn);
 
+const LEGAL_TRANSITIONS = Object.freeze({ dispatching: ['accepted', 'rejected', 'ambiguous', 'resolving_generated', 'resolving_not_generated'], ambiguous: ['resolving_generated', 'resolving_not_generated'], resolving_generated: ['resolved_generated'], resolving_not_generated: ['resolved_not_generated'], accepted: ['resolved_generated'] });
 class DispatchLedgerError extends Error { constructor(code) { super(code); this.name = 'DispatchLedgerError'; this.code = code; } }
 
 class InMemoryDispatchLedger {
@@ -56,6 +57,8 @@ class InMemoryDispatchLedger {
   // Forward-only conditional transition. Returns the updated row or null when the current state is not one of `from`.
   async transition({ tenantId, jobId, from, to, resultRef = null, evidenceRef = null }) {
     const r = this.rows.get(this.key(tenantId, jobId)); if (!r || ![].concat(from).includes(r.state)) return null;
+    // Same state machine as the SQL trigger (supabase draft item 7): an illegal move throws, exactly as the database does.
+    if (r.state !== to && !LEGAL_TRANSITIONS[r.state]?.includes(to)) throw new Error(`illegal generation_dispatch_markers transition ${r.state} -> ${to}`);
     if (evidenceRef !== null && r.evidence_ref !== null && r.evidence_ref !== evidenceRef) return null; // evidence is write-once
     r.state = to; if (resultRef !== null) r.result_ref = resultRef; if (evidenceRef !== null) r.evidence_ref = evidenceRef; r.updated_at = this.now().toISOString(); return { ...r };
   }
