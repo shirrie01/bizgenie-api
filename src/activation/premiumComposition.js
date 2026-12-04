@@ -100,6 +100,8 @@ async function createPremiumComposition({
       need(!media.videoEnabled || videoGenerationRepository, "VIDEO_GENERATION_ENABLED needs the video generation repository");
       creative = new ExistingCreativeServicesAdapter({ jobs, mediaAssets: media.mediaAssetRepository, imageService, videoService, executionPolicy: generationExecutionPolicy });
     }
+    // Fail closed: with a dispatch ledger, every provider-calling service of the quoted worker must carry the shared guard (a missing guard would be an unguarded alternate path).
+    if (dispatchGuard) { for (const [name, svc] of [["text", text], ["image", creative && creative.imageService], ["video", creative && creative.videoService]]) { if (svc && (svc.dispatchGuard !== dispatchGuard)) throw new Error(`DISPATCH_GUARD_MISSING_ON_QUOTED_${name.toUpperCase()}`); } }
     const router = new QuotedExecutionRouter({ jobs, executionPolicy: generationExecutionPolicy, text, creative });
     generationWorker = new FencedGenerationWorker({ quoteService: generationQuoteService, provider: router, executionPolicy: generationExecutionPolicy });
     if(founderAcceptance)generationWorker.providerScope=founderAcceptance.providerScopeFor(generationWorker,founderAcceptance.operationsForRow);

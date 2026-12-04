@@ -31,6 +31,7 @@ class VideoGenerationService {
       try{return await this.repository.update(request.generation_id,{status:"submitted",provider:result.provider,provider_job_id:result.provider_job_id,provider_model:result.provider_model,provider_diagnostics:result.diagnostics,provider_cost_evidence:result.cost_evidence,updated_at:this.timestamp()});}catch(persistError){ if(job) throw new GenerationReconciliationRequiredError({jobId:job.job_id,generationId:request.generation_id}); throw persistError; }
     }catch(error){ if(error instanceof GenerationReconciliationRequiredError) throw error; const safeError=error instanceof VideoGenerationError?error:new VideoGenerationInternalError(); await this.markFailed(request.generation_id,safeError.code); throw safeError;}
   }
+  // After settlement (marker resolved_generated with its write-once evidence) the same trusted operation is still recoverable: a queued row left behind is repaired, never abandoned, and nothing is resubmitted.
   // BG-ACC-04 P0: an accepted dispatch marker proves the provider accepted ONE submission and holds its operation id, but the video record may still be queued
   // (the post-acceptance write failed). Repair that tenant/job-scoped record from the trusted marker, never by submitting again. Provider identity (provider, model)
   // is not in the marker, so it is taken from a read-only provider status check on THAT operation id, never invented. Any doubt -> reconciliation required, credits retained.
@@ -40,7 +41,7 @@ class VideoGenerationService {
     let record; try{record=await this.get(generationId);}catch(_error){throw refuse();}
     if(record.generation_job_id!==job.job_id||(record.tenant_id&&record.tenant_id!==job.tenant_id)||record.project_id!==job.project_id) throw refuse();
     let marker; try{marker=await this.dispatchGuard.ledger.get({tenantId:job.tenant_id,jobId:job.job_id});}catch(_error){throw refuse();}
-    if(!marker||marker.state!=="accepted"||marker.tenant_id!==job.tenant_id||marker.job_id!==job.job_id||marker.generation_id!==generationId||typeof marker.result_ref!=="string"||!marker.result_ref) throw refuse();
+    if(!marker||!(marker.state==="accepted"||(marker.state==="resolved_generated"&&typeof marker.evidence_ref==="string"&&marker.evidence_ref))||marker.tenant_id!==job.tenant_id||marker.job_id!==job.job_id||marker.generation_id!==generationId||typeof marker.result_ref!=="string"||!marker.result_ref) throw refuse();
     if(record.provider_job_id) { if(record.provider_job_id!==marker.result_ref||!["submitted","processing","completed"].includes(record.status)) throw refuse(); return record; }
     if(record.status!=="queued") throw refuse();
     let polled; try{polled=normalizePoll(await this.provider.poll({provider_job_id:marker.result_ref,quality:record.quality,aspect_ratio:record.aspect_ratio,duration_seconds:record.duration_seconds,transaction_correlation_id:record.transaction_correlation_id}));}catch(_error){throw refuse();}
