@@ -1,4 +1,4 @@
-const {QuoteError}=require('../generation-quotes/service');
+const {QuoteError}=require('../generation-quotes/service');const {LocalOutputRejectedError}=require('../generation-quotes/localRejection');
 const {deriveAllowableEvidenceAnchors,resolveEvidenceAnchorReferences,validateSelectedStrategy,validateFinalDraftStrategyFidelity,validateDraftExecutionFidelity,renderEvidenceAnchorCatalog,renderSelectedStrategyExecutionContract,CAMPAIGN_CREATIVE_BRIEF}=require('../campaigns/generation');
 class StrategyStageHandler{
  async run({request,profile,context,generator,branding}){
@@ -9,10 +9,10 @@ class StrategyStageHandler{
   if(result.metadata?.model&&result.metadata.model!==profile.provider_model)throw new QuoteError('PROVIDER_PROFILE_MISMATCH',503);
   if(stage==='strategy'){
    const resolved=resolveEvidenceAnchorReferences(result.metadata,anchors),selection=result.metadata?.selection_evidence;
-   if(!resolved.ok||!validateSelectedStrategy(resolved.selected_strategy,{campaign,variant,brandContext:context,candidates:resolved.candidates,selection_evidence:selection}).ok)throw new QuoteError('STRATEGY_OUTPUT_REQUIRES_REVIEW',409);
+   if(!resolved.ok||!validateSelectedStrategy(resolved.selected_strategy,{campaign,variant,brandContext:context,candidates:resolved.candidates,selection_evidence:selection}).ok)throw new LocalOutputRejectedError('STRATEGY_OUTPUT_REQUIRES_REVIEW',409,{stage:'strategy'});
    return {status:'succeeded',result:{strategy:{selected_strategy:resolved.selected_strategy,candidates:resolved.candidates,selection_evidence:selection,content_dna:profile.content_dna},provenance:{origin:'ai_generated_strategy',workflow_id:request.strategy_stage.workflow_id}}};
   }
-  const selected=previous?.strategy?.selected_strategy;if(!selected||require('../generation').findMissingSections(result.text).length||!validateDraftExecutionFidelity(result.text,selected).ok||!validateFinalDraftStrategyFidelity(result.text,{campaign,brandContext:context,selected_strategy:selected}).ok)throw new QuoteError('STRATEGY_OUTPUT_REQUIRES_REVIEW',409);
+  const selected=previous?.strategy?.selected_strategy;if(!selected||require('../generation').findMissingSections(result.text).length||!validateDraftExecutionFidelity(result.text,selected).ok||!validateFinalDraftStrategyFidelity(result.text,{campaign,brandContext:context,selected_strategy:selected}).ok)throw new LocalOutputRejectedError('STRATEGY_OUTPUT_REQUIRES_REVIEW',409,{stage:'draft'});
   return {status:'succeeded',result:{content:{title:null,body:result.text,caption:null,alt_text:null,asset_refs:[]},provenance:{origin:'ai_generated',workflow_id:request.strategy_stage.workflow_id,predecessor_job_id:previous.job_id,predecessor_result_hash:previous.result_hash,supplied_asset_ids:[]}}};
  }
 }
