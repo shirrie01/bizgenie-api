@@ -49,7 +49,7 @@ test("durable lead, receipt, consent, abuse limits, draft preview and deletion o
       const cleanup = new Pool({ connectionString: endpoint });
       try { await cleanup.query(`DROP DATABASE ${name}`); } finally { await cleanup.end(); }
     });
-    await pool.query(fs.readFileSync(path.join(__dirname, "../supabase/migrations/20261126140000_create_early_access_interest.sql"), "utf8"));
+    await pool.query(fs.readFileSync(path.join(__dirname, "../supabase/migrations/20261211090000_create_early_access_interest.sql"), "utf8"));
     const repository = new EarlyAccessRepository(pool);
     await repository.initialize();
     const app = createApp({ earlyAccessRouter: createEarlyAccessRouter({ repository, config, maxAttempts: 20 }) });
