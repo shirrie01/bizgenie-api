@@ -33,11 +33,13 @@ async function listAbsorbedCostAllocations({ pool, tenantId = null, since, until
       reservation_id: null, operation: null, estimated_exposure_minor: null, verified_actual_minor: null, evidence_ref: null, reservation_state: null, cost_status: 'incomplete', incomplete_reason: null };
     const bad = (reason) => ({ ...out, incomplete_reason: reason });
     if (x.allocation_tenant_id !== x.quote_tenant_id || x.allocation_job_id !== x.job_id) return bad('ALLOCATION_IDENTITY_MISMATCH');
-    if (found.length === 0) return bad('RESERVATION_MISSING');
-    if (found.length > 1) return bad('RESERVATION_AMBIGUOUS');
-    const r = found[0];
+    // Tenant ownership is validated BEFORE any reservation field is projected. A foreign-tenant reservation is never described (no id, operation, state, bound, actual or evidence).
+    const own = found.filter((r) => r.tenant_id === x.quote_tenant_id);
+    if (found.length !== own.length) return bad('RESERVATION_TENANT_MISMATCH');
+    if (own.length === 0) return bad('RESERVATION_MISSING');
+    if (own.length > 1) return bad('RESERVATION_AMBIGUOUS');
+    const r = own[0];
     Object.assign(out, { reservation_id: r.id, operation: r.operation, reservation_state: r.state, estimated_exposure_minor: num(r.bound_minor) });
-    if (r.tenant_id !== x.quote_tenant_id) return bad('RESERVATION_TENANT_MISMATCH');
     if (r.state === 'settled') {
       if (r.actual_minor === null || !r.evidence_ref || num(r.actual_minor) > num(r.bound_minor)) return bad('SETTLED_EVIDENCE_INCOMPLETE');
       return { ...out, verified_actual_minor: num(r.actual_minor), evidence_ref: r.evidence_ref, cost_status: 'verified_actual' };
