@@ -360,7 +360,9 @@ function createApp({
     brandBrainRepository,
     dispatchGuard,
   });
+  const videoAssetProof = mediaAssetRepository && mediaPreviewStorage ? require("./src/video-generation/assetProof").createVideoAssetProof({ mediaAssets: mediaAssetRepository, storage: mediaPreviewStorage }) : null;
   const videoGenerationService = new VideoGenerationService({
+    assetProof: videoAssetProof,
     repository: videoGenerationRepository,
     provider: videoProvider,
     assetStore: videoAssetStore,
@@ -817,7 +819,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
   });
   }catch(error){await founderVideoSpendPool?.end();throw error;}
   // Closed unless BIZGENIE_RECONCILIATION_ENABLED=true (needs the ledger and a trusted Veo evidence adapter). Server-internal: no route is mounted for it.
-  const reconciliation = require('./src/generation-billing/composition').createProductionReconciliation({ env, ledger: dispatchLedger, orchestrator: billing.generationBillingOrchestrator, jobRepository: generationJobRepository, videoProvider: media.videoProvider, videoRepository: videoGenerationRepository });
+  const reconciliation = require('./src/generation-billing/composition').createProductionReconciliation({ env, ledger: dispatchLedger, orchestrator: billing.generationBillingOrchestrator, jobRepository: generationJobRepository, videoProvider: media.videoProvider, videoRepository: videoGenerationRepository, verifyVideoAsset: media.mediaAssetRepository && media.mediaPreviewStorage ? require("./src/video-generation/assetProof").createVideoAssetProof({ mediaAssets: media.mediaAssetRepository, storage: media.mediaPreviewStorage }) : null });
   const stripe = createStripeProductionComposition({
     billingRepository: billing.billingRepository,
     billingService: billing.billingService,

@@ -46,7 +46,10 @@ class ExistingCreativeServicesAdapter{
    let record;try{record=await this.videoService.get(job.job_id);}catch{return {status:'unknown'};}
    if(record.generation_job_id!==job.job_id||record.tenant_id!==job.tenant_id||!record.provider_job_id)return {status:'unknown'};
    try{record=await this.videoService.poll(job.job_id);}catch(error){if(error.code==='VIDEO_PROVIDER_FAILED'||error.code==='VIDEO_OUTPUT_INVALID')return {status:'failed',definitive:true,error_code:error.code,provider_reference:record.provider_job_id};return {status:'unknown',provider_reference:record.provider_job_id};}
-   return record.status==='completed'?this.outcome(job,record.asset,stored.request,record.provider_job_id):{status:'pending',provider_reference:record.provider_job_id};
+   if(record.status!=='completed')return {status:'pending',provider_reference:record.provider_job_id};
+   // Debit boundary for quoted video: the same authoritative proof (lineage, row, storage object, tenant/project) as the customer path. Any doubt keeps the reservation held.
+   try{if(typeof this.videoService.verifyCompletedAsset!=='function')throw new Error('PROOF_UNAVAILABLE');await this.videoService.verifyCompletedAsset(record,{tenantId:job.tenant_id,jobId:job.job_id,projectId:job.project_id,providerOperationId:record.provider_job_id});}catch{return {status:'unknown',provider_reference:record.provider_job_id};}
+   return this.outcome(job,record.asset,stored.request,record.provider_job_id);
   }
   return {status:'unknown'};
  }

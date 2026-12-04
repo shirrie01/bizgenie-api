@@ -38,3 +38,21 @@ Mounting the ledger and reconciler in production, an approved A-03 migration, a 
 - **Reachable states only.** `accepted` is the only marker state that carries an operation reference. `ambiguous`/`dispatching` carry none, so Veo evidence cannot resolve them (manual escalation). `InMemoryDispatchLedger` now enforces the same transition matrix as the SQL trigger (illegal moves such as `accepted -> ambiguous` throw), so tests cannot fabricate unreachable states.
 - **Provider-reported generation is not customer output.** The Veo adapter reports `output_persisted` only when the durable record is `completed`, has an asset and carries the same operation id. `resolveAccepted` refuses (`RECONCILE_OUTPUT_NOT_PERSISTED`) to debit otherwise; the reservation stays held until the normal poll persists the output. The provider cost of unpersisted output is a separate commercial question (see the cost-allocation note).
 - **Premium quoted worker.** `ExistingTextGenerationAdapter` runs behind the shared dispatch marker when a ledger is configured: ambiguous failures hold, retries cannot call the provider again, refusals before the first submission are definitive. Without a ledger, behaviour is unchanged. Residual: with a ledger, an unexpected non-provider error thrown inside the guarded generator (for example a policy refusal inside the execution-policy wrapper) is classified ambiguous and holds the reservation; this over-holds rather than under-holds and is only reachable when the closed flag is enabled.
+
+## Authoritative asset proof before any video debit (ACC-04 C3 correction)
+
+A truthy `record.asset` pointer is not proof of a deliverable. Every video settlement boundary now calls `createVideoAssetProof` (`src/video-generation/assetProof.js`) first and fails closed (`VIDEO_ASSET_UNAVAILABLE`, 503; reservation held, nothing debited or released, no retry):
+
+| Boundary | Where |
+|---|---|
+| Customer poll / GET | `src/video-generation/router.js` via `VideoGenerationService.verifyCompletedAsset` |
+| Operator reconciler (accepted marker) | `createVeoEvidenceAdapter({ verifyAsset })` -> `output_persisted` |
+| Quoted-worker video reconcile | `ExistingCreativeServicesAdapter.reconcile` |
+
+Proof checks: record bound to the frozen tenant/job/project (and, when reconciling, the marker's operation id); pointer `asset_id` resolves to an **active** `media_assets` row for that tenant+project (customer-scoped lookup) that is `generated`/`video`, with `generation_job_id`/`generation_id` equal to this record; pointer location/mime equal the row; the storage object exists, is non-empty and matches the row's size/type (`statPreview`, the same read path preview delivery uses). No proof dependency configured => refuse.
+
+Known limits (stated, not hidden):
+- `media_assets` carries no provider-operation column. Lineage to the provider operation is the durable record (`provider_job_id`, written only by the accepted-operation path) -> `asset_id` -> row bound to the same job/generation. A per-object provider-operation stamp would need a separately approved additive migration or object metadata at copy time.
+- Verification and debit are not one atomic step: an object deleted between the proof and the debit is caught on the next boundary, not prevented.
+- Customer access is tenant/project-scoped existence and readability by the service principal; per-user ACLs are not modelled in this store.
+- The synthetic persistence seam in earlier tests is replaced here by a real proof over an in-memory repository (unit/router) and the real `PostgresMediaAssetRepository` with a fake object store (PG17). No real GCS object was read.
