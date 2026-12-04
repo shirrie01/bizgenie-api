@@ -67,12 +67,16 @@ const validTtl = (v) => Number.isSafeInteger(v) && v >= TTL_MIN_SECONDS && v <= 
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 // Strict UTC instant (round-trips through Date, so 2026-02-31 and 24:00:00 are refused); returns epoch ms or null.
 const instant = (v) => { if (typeof v !== 'string' || !INSTANT.test(v)) return null; const d = new Date(v); const t = d.getTime(); if (!Number.isFinite(t)) return null; const norm = (x) => x.replace(/\.000Z$/, 'Z'); return norm(d.toISOString()) === norm(v) ? t : null; };
-const validExpiryConfig = (x) => !!x && typeof x === 'object' && x.now instanceof Date && Number.isFinite(x.now.getTime()) && validTtl(x.maxTtlSeconds);
+// Optional per-evaluator-kind lifetimes can only TIGHTEN the single ceiling (never extend it): each value must itself be valid and <= maxTtlSeconds, keys must be known evaluator kinds.
+const validTtlByKind = (m, max) => m === undefined || m === null || (typeof m === 'object' && !Array.isArray(m) && Object.keys(m).length > 0 && Object.keys(m).every((k) => EVALUATORS.includes(k) && validTtl(m[k]) && m[k] <= max));
+const validExpiryConfig = (x) => !!x && typeof x === 'object' && x.now instanceof Date && Number.isFinite(x.now.getTime()) && validTtl(x.maxTtlSeconds) && validTtlByKind(x.maxTtlByKind, x.maxTtlSeconds);
 // Returns null when the evidence validity window is acceptable at expiry.now, else a reason code. Valid only while issued_at <= now < expires_at (the exact expires_at instant is already expired).
 function validityProblem(e, expiry) {
   if (e.issued_at === undefined || e.issued_at === null || e.expires_at === undefined || e.expires_at === null) return 'EVIDENCE_VALIDITY_MISSING';
   const iat = instant(e.issued_at), exp = instant(e.expires_at); if (iat === null || exp === null || exp <= iat) return 'EVIDENCE_VALIDITY_INVALID';
-  if (exp - iat > expiry.maxTtlSeconds * 1000) return 'EVIDENCE_TTL_EXCEEDED';
+  const kind = evaluatorKind(e.evaluator); const perKind = expiry.maxTtlByKind && Object.prototype.hasOwnProperty.call(expiry.maxTtlByKind, kind) ? expiry.maxTtlByKind[kind] : null;
+  if (expiry.maxTtlByKind && !validTtlByKind(expiry.maxTtlByKind, expiry.maxTtlSeconds)) return 'EVIDENCE_TTL_CONFIG_INVALID';
+  if (exp - iat > (perKind !== null ? Math.min(perKind, expiry.maxTtlSeconds) : expiry.maxTtlSeconds) * 1000) return 'EVIDENCE_TTL_EXCEEDED';
   const now = expiry.now.getTime(); if (iat > now) return 'EVIDENCE_NOT_YET_VALID'; if (now >= exp) return 'EVIDENCE_EXPIRED'; return null;
 }
 const bindingComplete = (b) => !!b && typeof b === 'object' && ['t', 'p', 'b', 'ca', 'ci', 'v', 'r'].every((k) => typeof b[k] === 'string' && b[k].length > 0);

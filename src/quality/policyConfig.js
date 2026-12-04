@@ -17,7 +17,10 @@ function loadQualityConfig(env = process.env) {
   // FD-09: the maximum evidence lifetime is a REQUIRED setting with NO default (duration not approved). Only a plain positive integer inside the engineering guardrails counts; anything else is absent.
   const rawTtl = env && typeof env.CREATIVE_QUALITY_EVIDENCE_TTL_SECONDS === 'string' && /^[1-9][0-9]{0,8}$/.test(env.CREATIVE_QUALITY_EVIDENCE_TTL_SECONDS) ? Number(env.CREATIVE_QUALITY_EVIDENCE_TTL_SECONDS) : null;
   const evidence_ttl_seconds = validTtl(rawTtl) ? rawTtl : null;
-  return { enabled, evidence_ttl_seconds, blocking_authorisation_ref: blockingReference(env), trusted, evidence_key };
+  // Optional FD-09 follow-up: JSON object {"deterministic":s,"model":s,"human":s}. It can only tighten the single ceiling above; anything malformed is recorded as invalid and fails closed at construction (never silently ignored).
+  let evidence_ttl_by_kind = null, evidence_ttl_by_kind_invalid = false; const rawMap = env && env.CREATIVE_QUALITY_EVIDENCE_TTL_SECONDS_BY_KIND;
+  if (rawMap !== undefined && rawMap !== '') { try { const m = JSON.parse(rawMap); if (m && typeof m === 'object' && !Array.isArray(m) && Object.keys(m).length && Object.keys(m).every((k) => ['deterministic', 'model', 'human'].includes(k) && validTtl(m[k]))) evidence_ttl_by_kind = Object.freeze({ ...m }); else evidence_ttl_by_kind_invalid = true; } catch { evidence_ttl_by_kind_invalid = true; } }
+  return { enabled, evidence_ttl_seconds, evidence_ttl_by_kind, evidence_ttl_by_kind_invalid, blocking_authorisation_ref: blockingReference(env), trusted, evidence_key };
 }
 // Throws QualityConfigError unless the server-held policy is valid and matches the pinned version and digest. Returns the trusted pin.
 function resolveTrustedPolicy(config, policy) {
@@ -38,4 +41,11 @@ function resolveEvidenceTtl(config) {
   if (!config || !validTtl(config.evidence_ttl_seconds)) throw new QualityConfigError('QUALITY_EVIDENCE_TTL_INVALID');
   return config.evidence_ttl_seconds;
 }
-module.exports = { resolveEvidenceTtl, resolveEvidenceKey, QualityConfigError, loadQualityConfig, resolveTrustedPolicy };
+function resolveEvidenceTtlByKind(config) {
+  if (!config) throw new QualityConfigError('QUALITY_EVIDENCE_TTL_INVALID');
+  if (config.evidence_ttl_by_kind_invalid) throw new QualityConfigError('QUALITY_EVIDENCE_TTL_BY_KIND_INVALID');
+  if (!config.evidence_ttl_by_kind) return null;
+  const max = resolveEvidenceTtl(config); if (Object.values(config.evidence_ttl_by_kind).some((v) => v > max)) throw new QualityConfigError('QUALITY_EVIDENCE_TTL_BY_KIND_EXCEEDS_CEILING');
+  return config.evidence_ttl_by_kind;
+}
+module.exports = { resolveEvidenceTtlByKind, resolveEvidenceTtl, resolveEvidenceKey, QualityConfigError, loadQualityConfig, resolveTrustedPolicy };

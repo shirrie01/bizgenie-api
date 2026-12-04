@@ -4,7 +4,7 @@
 // Policy version and digest come from server configuration; the evidence cannot supply or alter the policy. Enabled with a missing, invalid or edited policy fails closed at construction.
 const { randomUUID } = require('node:crypto');
 const { CRITERIA, evaluate, subjectFingerprint, sha, validEvaluatorIdentity, snapshotEvidence, scopeBinding, instant } = require('./creativeAcceptance');
-const { loadQualityConfig, resolveTrustedPolicy, resolveEvidenceKey, resolveEvidenceTtl } = require('./policyConfig');
+const { loadQualityConfig, resolveTrustedPolicy, resolveEvidenceKey, resolveEvidenceTtl, resolveEvidenceTtlByKind } = require('./policyConfig');
 const { loadRoster } = require('../evaluator-roster');
 const { SCOPE_KEYS } = require('./repository');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; const TEXT = /^[A-Za-z0-9_.:-]{1,120}$/;
@@ -41,13 +41,14 @@ function createQualityService({ env = process.env, policy, repository, evidenceK
   if (!repository || typeof repository.insert !== 'function' || typeof repository.listByRevision !== 'function') throw new TypeError('QUALITY_REPOSITORY_REQUIRED');
   const trusted = resolveTrustedPolicy(config, policy); // throws QualityConfigError when missing, invalid or edited
   const key = resolveEvidenceKey(config, evidenceKey); // throws QUALITY_EVIDENCE_KEY_MISSING: no default key exists
+  const ttlByKind = resolveEvidenceTtlByKind(config); // optional per-evaluator-kind tightening; throws if malformed or above the ceiling
   const ttl = resolveEvidenceTtl(config); // FD-09: throws QUALITY_EVIDENCE_TTL_INVALID; there is no default lifetime
   const trustedRoster = roster || loadRoster({ env }); // FD-08: throws RosterError (fail closed) for an unapproved, empty, unpinned, tampered or unreadable roster
   if (!trustedRoster || typeof trustedRoster.trusts !== 'function') throw new TypeError('QUALITY_ROSTER_REQUIRED');
   const frozen = JSON.parse(JSON.stringify(policy));
   return Object.freeze({
     // blocking_authorisation_ref only reports configuration; this lane implements no blocking path, so blocks is always false.
-    describe: () => ({ policy_version: trusted.version, policy_sha256: trusted.policy_sha256, evidence_ttl_seconds: ttl, roster_sha256: trustedRoster.sha256 || null, mode: 'advisory', blocking_authorisation_ref: config.blocking_authorisation_ref }),
+    describe: () => ({ policy_version: trusted.version, policy_sha256: trusted.policy_sha256, evidence_ttl_seconds: ttl, evidence_ttl_by_kind: ttlByKind, roster_sha256: trustedRoster.sha256 || null, mode: 'advisory', blocking_authorisation_ref: config.blocking_authorisation_ref }),
     async assess({ scope, revision_id, subject, evidence } = {}) {
       if (!validScope(scope) || !UUID.test(revision_id || '')) return refused('SCOPE_INVALID');
       const snap = snapshotEvidence(evidence); // read the caller's object exactly once; everything below uses this frozen copy
@@ -55,7 +56,7 @@ function createQualityService({ env = process.env, policy, repository, evidenceK
       if (!evidenceBounded(snap)) return refused('EVIDENCE_OVERSIZE');
       let fp; try { fp = subjectFingerprint(subject); } catch { return refused('QUALITY_SUBJECT_INVALID'); }
       const now = clock(); if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return refused('CLOCK_INVALID');
-      const result = evaluate({ subject, evidence: snap, policy: frozen, trusted, requireEvaluatorIdentity: true, evidenceKey: key, binding: scopeBinding(scope, revision_id), roster: trustedRoster, expiry: { now, maxTtlSeconds: ttl } });
+      const result = evaluate({ subject, evidence: snap, policy: frozen, trusted, requireEvaluatorIdentity: true, evidenceKey: key, binding: scopeBinding(scope, revision_id), roster: trustedRoster, expiry: { now, maxTtlSeconds: ttl, ...(ttlByKind ? { maxTtlByKind: ttlByKind } : {}) } });
       const criteria = criteriaFrom(result, snap);
       const out = { advisory: true, blocks: false, eligible: result.eligible, requires_customer_review: true, recorded: false, reasons: result.reasons, criteria, policy_version: trusted.version, subject_fingerprint: fp };
       if (!result.record_sha256) return out; // policy refused: nothing is recorded
