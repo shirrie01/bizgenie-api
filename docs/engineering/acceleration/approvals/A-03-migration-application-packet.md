@@ -34,7 +34,7 @@ Incremental spend GBP 0 on an existing database (no new infrastructure). Stage 1
 One operator identity able to run DDL and `CREATE ROLE` on the target (owner-level), time-boxed, named by the founder. No application runtime identity changes. No service role key is used or shared.
 
 ## 6. Preconditions
-1. Independent (Codex) verdict on the exact code head, hosted CI SUCCESS on it (current verified head `f87503890c7832229808731e687b244b0d46894b`, run 47077122694, before any later commit).
+1. Independent (Codex) verdict on the exact code head, hosted CI SUCCESS on it (the earlier head `f87503890c78…` / run 47077122694 is STALE and superseded; restate the accepted head, its independent acceptance reference and its CI run at approval time, see `A-03-TARGET-SCHEMA-AND-BACKUP-CHECKLIST.md` section 1).
 2. Rehearsal evidence (RECOMPUTED 2026-12-04 at the #314 migration set, supersedes the earlier 45-migration chain `da0e8412…` and the ACC-03 46-migration chain `92a2f257…`, which predates the item 7 edit): PG17.12, **46 migrations**, 54 draft checks, ok, chain `1da72a3905636dcac1c171918d4f0a5ead3c02480d5fdf01581aff9dbc44fb05` (`docs/engineering/acceleration/evidence/pg17-rehearsal-acc04-c3-runtime-closure.json`). Disposable local container, no cloud, £0. Any later edit to a migration file invalidates this chain.
 3. A restorable backup or point-in-time recovery confirmed by the operator, timestamped.
 4. Founder confirms the application code that writes `internal_release_path` provenance is NOT deployed against the target before step 4 of section 1 is applied (it is not mounted today).
@@ -47,7 +47,7 @@ One operator identity able to run DDL and `CREATE ROLE` on the target (owner-lev
 Any file errors; unexpected unapplied earlier migration; row counts change; the preflight reports an existing object; lock wait exceeds the agreed window; any query shows a using(true) policy after step 6; any privilege audit item fails.
 
 ## 9. Rollback and cleanup
-Use the ROLLBACK NOTE in each migration, in reverse order (09, 08, 07, 06, 05, 04): policy-only for 09; column drop for 08 discards recorded expiry and roster digests; dropping 07's tables **irreversibly destroys the provenance and tombstone audit trail** (export first); step 04 rollback deletes every quality record and needs `revoke usage on schema public` before `DROP ROLE`. Prefer restoring the Stage 1 copy over rollback. Cleanup: drop the Stage 1 database, revoke the operator's temporary DDL permission, record hashes and results.
+Item 7 (`20261210090000`) is covered in the checklist section 2 and must be exported first. Use the ROLLBACK NOTE in each migration, in reverse order (10, 09, 08, 07, 06, 05, 04): policy-only for 09; column drop for 08 discards recorded expiry and roster digests; dropping 07's tables **irreversibly destroys the provenance and tombstone audit trail** (export first); step 04 rollback deletes every quality record and needs `revoke usage on schema public` before `DROP ROLE`. Prefer restoring the Stage 1 copy over rollback. Cleanup: drop the Stage 1 database, revoke the operator's temporary DDL permission, record hashes and results.
 
 ## 10. Remaining risks
 Quality scope is chosen by the trusted server (compromised runtime login can choose another tenant); owner/superuser can TRUNCATE provenance; lock duration unmeasured on real data volumes; no dedicated runtime login exists yet; the application is not wired to use any of this (A-05 hosted activation is separate and on HOLD).
