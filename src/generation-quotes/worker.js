@@ -31,6 +31,18 @@ constructor({quoteService,provider,executionPolicy=null,fault=async()=>{},provid
   if(!['calling','recovery_required'].includes(row.state))throw new QuoteError('EXECUTION_FENCE_STALE');
   await client.query("update public.generation_execution_claims set state='recovery_required',provider_reference=coalesce($2,provider_reference),updated_at=$3 where job_id=$1",[claim.job_id,reference,this.quotes.now()]);
  });}
+ // Durable provider result, stored while the claim is still unsettled (state recovery_required, same fence/token). Only a definitive outcome is stored; first writer wins and a different later result is refused.
+ async persistOutcome(claim,outcome){
+  if(!outcome||!(outcome.status==='succeeded'||outcome.status==='failed'&&outcome.definitive===true))return false;
+  let serialized;try{serialized=JSON.stringify(outcome);}catch{return false;}if(Buffer.byteLength(serialized)>65536)return false;
+  try{return await this.billing.withTransaction(async client=>{
+   const row=await this.load(client,claim.job_id);this.match(row,claim);
+   if(['succeeded','failed'].includes(row.state))return false;
+   if(!['calling','recovery_required'].includes(row.state))return false;
+   if(row.result!==null&&row.result!==undefined){if(digest(row.result)!==digest(outcome))throw new QuoteError('EXECUTION_RESULT_CONFLICT');return true;}
+   await client.query("update public.generation_execution_claims set state='recovery_required',result=$2,provider_reference=coalesce($3,provider_reference),updated_at=$4 where job_id=$1",[claim.job_id,outcome,outcome.provider_reference||null,this.quotes.now()]);return true;
+  });}catch(error){if(error&&error.code==='EXECUTION_RESULT_CONFLICT')throw error;return false;}
+ }
  async finalize(claim,outcome){
   if(!outcome||!['succeeded','failed'].includes(outcome.status)||outcome.status==='failed'&&outcome.definitive!==true)throw new QuoteError('EXECUTION_RECONCILIATION_REQUIRED',503);
   const serialized=JSON.stringify(outcome);if(Buffer.byteLength(serialized)>65536)throw new QuoteError('PROVIDER_RESULT_INVALID',503);
@@ -50,6 +62,8 @@ constructor({quoteService,provider,executionPolicy=null,fault=async()=>{},provid
   await this.fault('after_call_boundary_before_provider');
 const submit=()=>this.providerScope(claim,()=>this.provider.submit({idempotency_key:claim.job_id,profile:row.profile,request:row.request}));
   const outcome=await (this.executionPolicy?this.executionPolicy.runClaim(claim,submit):submit());
+  // Write-ahead of the provider's committed outcome: if this process dies before finalize, a fresh worker settles from the stored result and never calls the provider again.
+  await this.persistOutcome(claim,outcome);
   await this.fault('after_provider_before_settlement');
   if(outcome?.status==='pending'||outcome?.status==='unknown'){await this.recovery(claim,outcome.provider_reference);return {status:'recovery_required'};}
   return await this.finalize(claim,outcome);
@@ -63,6 +77,8 @@ const submit=()=>this.providerScope(claim,()=>this.provider.submit({idempotency_
  async _reconcile(claim){
   const row=await this.billing.withTransaction(async client=>{const r=await this.load(client,claim.job_id);this.match(r,claim);if(!['calling','recovery_required','succeeded','failed'].includes(r.state))throw new QuoteError('EXECUTION_FENCE_STALE');return r;});
   if(['succeeded','failed'].includes(row.state))return {status:row.state,replay:true};
+  // A durably stored provider outcome is the original committed result: settle from it. No provider call, no fabricated result.
+  if(row.result&&(row.result.status==='succeeded'||row.result.status==='failed'&&row.result.definitive===true))return this.finalize(claim,row.result);
   if(typeof this.provider.reconcile!=='function')throw new QuoteError('EXECUTION_RECONCILIATION_REQUIRED',503);
   if(this.quotes.executionLimits)await this.quotes.executionLimits.reconcileBudget(claim);
   // Reconciliation must query by stable provider identity, never submit again.

@@ -79,6 +79,28 @@ const url=process.env.TEST_DATABASE_URL;
   await assert.rejects(broken.run(claim),{code:'EXECUTION_RECONCILIATION_REQUIRED'});const before=await pool.query("select entry_type from credit_ledger where generation_id=$1",[claim.job_id]);assert.deepEqual(before.rows.map(r=>r.entry_type),['reservation']);
   const repaired=new FencedGenerationWorker({quoteService:r.q,provider,executionPolicy:policy});assert.equal((await repaired.reconcile(claim)).status,'succeeded');assert.equal(calls,1);
  });
+ it('durable provider result: a crash after the provider returned settles from the stored original result with no second call; a missing result stays held; concurrent reconcile debits once',async()=>{
+  const outcome={status:'succeeded',provider_reference:'mock_text_1',result:{content:{title:null,body:'Original committed text',caption:null,alt_text:null,asset_refs:[]},provenance:{origin:'ai_generated',supplied_asset_ids:[]}}};
+  const cnt=async(t)=>Number((await pool.query("select count(*)::int n from credit_ledger where entry_type=$1",[t])).rows[0].n);
+  // A: crash between provider return and finalize, then a FRESH worker (restart) reconciles from the stored result
+  const a=await ready();let calls=0,probes=0;const providerA={submit:async()=>{calls++;return outcome;},reconcile:async()=>{probes++;return {status:'unknown'};}};
+  const crash=new FencedGenerationWorker({quoteService:a.q,provider:providerA,fault:async(n)=>{if(n==='after_provider_before_settlement')throw Error('crash after provider');}});const claimA=await crash.claim(a.confirmed.job_id);await assert.rejects(crash.run(claimA),{code:'EXECUTION_RECONCILIATION_REQUIRED'});
+  const stored=(await pool.query("select state,result from generation_execution_claims where job_id=$1",[a.confirmed.job_id])).rows[0];assert.equal(stored.state,'recovery_required');assert.equal(stored.result.result.content.body,'Original committed text');
+  const debits0=await cnt('debit');const fresh=new FencedGenerationWorker({quoteService:quotes(),provider:providerA});const recClaim=await fresh.reconciliationClaim(a.confirmed.job_id);
+  const settled=await Promise.allSettled([fresh.reconcile(recClaim),new FencedGenerationWorker({quoteService:quotes(),provider:providerA}).reconcile(recClaim),fresh.reconcile(recClaim)]);
+  assert.ok(settled.some(s=>s.status==='fulfilled'&&s.value.status==='succeeded'),'one reconcile settles');assert.ok(settled.every(s=>s.status==='fulfilled'||['EXECUTION_BUSY','EXECUTION_RECONCILIATION_REQUIRED'].includes(s.reason.code)));
+  assert.equal((await fresh.reconcile(recClaim)).replay,true);assert.equal(await cnt('debit')-debits0,1,'one debit');assert.equal(calls,1,'one provider call');assert.equal(probes,0,'the stored result was used; the provider was never asked');
+  const done=(await pool.query("select state,result from generation_execution_claims where job_id=$1",[a.confirmed.job_id])).rows[0];assert.equal(done.state,'succeeded');assert.equal(done.result.result.content.body,'Original committed text');
+  // B: a different later outcome can never overwrite the stored original
+  const b=await ready();const wb=new FencedGenerationWorker({quoteService:b.q,provider:{submit:async()=>outcome},fault:async(n)=>{if(n==='after_provider_before_settlement')throw Error('crash');}});const cb=await wb.claim(b.confirmed.job_id);await assert.rejects(wb.run(cb));
+  assert.equal(await wb.persistOutcome(cb,outcome),true,'same result is idempotent');await assert.rejects(wb.persistOutcome(cb,{...outcome,result:{...outcome.result,content:{...outcome.result.content,body:'tampered'}}}),{code:'EXECUTION_RESULT_CONFLICT'});
+  assert.equal((await pool.query("select result->'result'->'content'->>'body' b from generation_execution_claims where job_id=$1",[b.confirmed.job_id])).rows[0].b,'Original committed text');
+  // C: provider never returned a definitive result (crash/timeout): nothing is fabricated, nothing is released, nothing is debited
+  const c=await ready();const rel0=await cnt('reservation_release'),deb0=await cnt('debit');const wc=new FencedGenerationWorker({quoteService:c.q,provider:{submit:async()=>{throw Error('socket hang up');},reconcile:async()=>({status:'unknown'})}});const cc=await wc.claim(c.confirmed.job_id);await assert.rejects(wc.run(cc),{code:'EXECUTION_RECONCILIATION_REQUIRED'});
+  await assert.rejects(wc.reconcile(await wc.reconciliationClaim(c.confirmed.job_id)),{code:'EXECUTION_RECONCILIATION_REQUIRED'});const held=(await pool.query("select state,result from generation_execution_claims where job_id=$1",[c.confirmed.job_id])).rows[0];assert.equal(held.state,'recovery_required');assert.equal(held.result,null);assert.equal(await cnt('reservation_release'),rel0);assert.equal(await cnt('debit'),deb0);
+  // D: non-definitive outcomes (pending / unknown / uncertain failure) are never stored as a result
+  assert.equal(await wb.persistOutcome(cb,{status:'pending'}),false);assert.equal(await wb.persistOutcome(cb,{status:'failed'}),false);
+ });
  it('durable text job survives reload, lists/polls, attaches atomically and never approves itself',async()=>{
   const {GenerationExecutionPolicy}=require('../src/generation-quotes/executionPolicy');const {ExistingTextGenerationAdapter}=require('../src/generation-quotes/textAdapter');const {PostgresGenerationJobRepository}=require('../src/generation-jobs');const {CreativeJobService}=require('../src/generation-quotes/jobs');
   const r=await ready(),policy=new GenerationExecutionPolicy({mode:'quoted_v1',quoteService:r.q});let calls=0;
@@ -245,7 +267,7 @@ const url=process.env.TEST_DATABASE_URL;
   assert.equal((await pool.query("select count(*)::int n from credit_ledger where generation_id=$1 and entry_type in('debit','reservation_release')",[job.job_id])).rows[0].n,0);
   const fresh=await strategyKit({pool,billing,now:()=>clock});let probes=0;
   const restarted=new FencedGenerationWorker({quoteService:fresh.q,provider:{submit:async()=>assert.fail('Recovery must never resubmit'),reconcile:async()=>{probes++;return outcome;}}});
-  const recovery=await restarted.reconciliationClaim(job.job_id);assert.equal((await restarted.reconcile(recovery)).status,'succeeded');assert.equal((await restarted.reconcile(recovery)).replay,true);assert.equal(probes,1);assert.equal(fresh.calls(),0);assert.equal(k.calls(),1);
+  const recovery=await restarted.reconciliationClaim(job.job_id);assert.equal((await restarted.reconcile(recovery)).status,'succeeded');assert.equal((await restarted.reconcile(recovery)).replay,true);assert.equal(probes,0,'the durably stored original result is used; the provider is not asked');assert.equal(fresh.calls(),0);assert.equal(k.calls(),1);
   const replay=await fresh.q.confirm(actor,quote.quote_id,body);assert.equal(replay.job_id,job.job_id);assert.equal(replay.reserved_credits,0);
   const entries=(await pool.query("select entry_type,count(*)::int n from credit_ledger where generation_id=$1 group by entry_type",[job.job_id])).rows;assert.deepEqual(Object.fromEntries(entries.map(x=>[x.entry_type,x.n])),{reservation:1,debit:1});
   assert.equal((await fresh.workflow.get(actor,scope,root.workflow_id)).completed,false);
