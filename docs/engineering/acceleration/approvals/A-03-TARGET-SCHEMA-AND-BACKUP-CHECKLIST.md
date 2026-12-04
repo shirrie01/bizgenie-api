@@ -44,12 +44,15 @@ from public.generation_execution_claims where state in ('claimed','calling','rec
 ```
 Preservation rules: the export and C/D/E counts are recorded before and after every step; a marker row is never edited by hand (the guard trigger forbids deletes and illegal transitions); an unsettled reservation is never released manually to make a rollback "clean"; `uncertain` provider-spend rows keep their bound (founder decision BG-COST-ALLOCATION-20261204 preserved). Stop if C, D or E is non-empty and a rollback was requested: settle through the reconciler on a restored copy first.
 
-## 4. Restored-copy rehearsal (Stage 1 instructions, NOT executed)
-1. Operator restores the latest backup/PITR point into a **new disposable PostgreSQL 17 database** (never the target). Record restore timestamp, source backup id, size and cost quote (ceiling GBP 0 unless the founder states a cap).
+## 4. Two different rehearsals (do not substitute one for the other)
+### 4A. Clean-room migration rehearsal (what `npm run migrations:rehearse:pg17` is)
+`scripts/pg17/run-local.js` starts a **throwaway, empty** `postgres:17` container (tmpfs, random port and password), runs `scripts/rehearse-migrations.js` with **synthetic** rows, and deletes the container. It proves only that the 46-file chain applies in order on an empty PG17 with legacy-shaped synthetic data (recorded chain `1da72a39…`). It takes no URL, restores nothing, reads no target schema or data and measures no lock on real volumes. **It is not restored-copy evidence and must not be pointed at, or reported as, a target or restored database.**
+### 4B. Genuine restored-copy rehearsal (Stage 1 instructions, NOT executed; needs operator + founder approval)
+1. Operator restores the latest backup/PITR point into a **new disposable PostgreSQL 17 server/database** (never the target). Record restore timestamp, source backup id, size and cost quote (ceiling GBP 0 unless the founder states a cap). Record that the restore itself succeeded and was queried.
 2. Record `select version()`, `select version, name from supabase_migrations.schema_migrations order by 1`, and row counts of `media_assets`, `customer_media_intakes`, `credit_ledger`, `generation_jobs`, `generation_execution_claims`, `provider_spend_reservations`.
 3. Run the section 3 queries (read-only) and archive results.
-4. Apply items 1 to 7 in order exactly as in the packet section 3; record sha256 and wall-clock/lock-wait per file (this measures the unmeasured lock exposure).
-5. Re-run the section 5 checks; confirm row counts are unchanged; run `npm run migrations:rehearse:pg17` pointed at the copy; run the C3 PG17 acceptance suite (`acc02-commercial-replay.postgres.integration.test.js`) against it.
+4. Apply items 1 to 7 to the restored copy only, in order, exactly as in the packet section 3; record sha256 and wall-clock/lock-wait per file (this measures the unmeasured lock exposure on real volumes).
+5. Re-run the section 5 checks; confirm row counts are unchanged. Do **not** run `migrations:rehearse:pg17` for this step (it ignores the restored copy). The repository PG test suites (for example `acc02-commercial-replay.postgres.integration.test.js`) `create database` on whatever server `TEST_DATABASE_URL` names and drop it afterwards; they never read the restored database's data, so they prove code behaviour on that server version, not the restored data. Run them only against a disposable restore server.
 6. Rehearse the rollback of items 7 to 1 on the copy (export first) and confirm the copy returns to the section 2 baseline; then drop the copy.
 Pass: all checks match; any deviation is a finding, not a fix-in-place.
 
@@ -75,12 +78,12 @@ select rolname, rolsuper, rolbypassrls, rolcanlogin from pg_roles where rolname 
 Expected: the four `anon/authenticated/service_role/PUBLIC` grant rows are empty; every listed private table has RLS enabled; the two NOLOGIN runtime roles are not superuser and not BYPASSRLS. Unknown target facts that remain unknown until the operator supplies them: backup/PITR existence and last-restore test, the real RLS state of existing tables, the identity the application logs in as, whether `generation_dispatch_markers` pre-exists (if so with the 200-char constraint, a separate additive migration is needed; see the dispatch-marker addendum).
 
 ## 6. Storage retention and object-generation protection requirements (operator gate; nothing configured)
-C3 settles a video debit only when the persisted object's bytes are read at the pinned storage generation and the same generation is re-proved inside the settlement lock. Source cannot protect the bucket itself, so before real storage is relied on the operator must supply and the founder approve:
+Status of the C3 source control (see `C3-PROVIDER-EVIDENCE-RECONCILIATION.md`): the video debit is designed to require an authoritative proof of the persisted object. Until the #322 correction (write-receipt generation bound to the original operation, quoted-worker fence in the settlement transaction) has independent acceptance on its exact head, treat C3 as **not fully settled** and operation lineage as **record-bound only**. Even after acceptance a PostgreSQL row lock cannot protect the bucket itself, so before real storage is relied on the operator must supply and the founder approve:
 1. Object versioning or an equivalent immutable-generation guarantee on the generated-media bucket, so a generation referenced by a settled debit cannot be silently replaced.
 2. A retention policy or object hold covering the customer-retrieval period for settled assets, so out-of-band deletion cannot occur inside it; a documented process for the deliberate deletion path (tombstone first).
 3. IAM: the runtime identity may read and write only its prefix; no broad delete; no public ACL.
 4. Evidence: bucket versioning/retention configuration read-out, an object-generation lifecycle rule, and a restore test of a deleted object. All C3 storage evidence to date is synthetic; none of this is real-cloud evidence.
-5. Provider-operation lineage is held in the record binding, not in a `media_assets` column; adding a column is a separate additive migration needing its own approval.
+5. Provider-operation lineage is held in the durable video record (and, after the #322 correction, in the write receipt on its asset pointer), not in a `media_assets` column; this is not a complete lineage guarantee and adding a column is a separate additive migration needing its own approval. Records written before the receipt existed fail closed (held) until an operator-approved repair.
 
 ## 7. Not done / needs founder
 Name the target and operator; supply the backup/PITR confirmation, schema_migrations output and the listed unknowns; approve A-03 in writing (this document is not approval); approve any additive migration for the 200-char case or operation lineage; approve bucket retention configuration. Nothing here changes any of those states.
