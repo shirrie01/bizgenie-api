@@ -1,3 +1,4 @@
+const { PATH: earlyAccessPath, createEarlyAccessComposition } = require("./src/early-access");
 const {
   BrandingConfigSchema,
   brandingConfig,
@@ -307,6 +308,7 @@ function createApp({
   servicePrincipalVerifier = new UnconfiguredServiceCredentialVerifier(),
   stripeSubscriptionService,
   paidBetaCaptureService,
+  earlyAccessRouter,
   billing,
   billingRepository,
   commercialCatalog = null,
@@ -376,6 +378,7 @@ function createApp({
   });
   app.use("/customer", privateResponse);
   app.use("/billing/stripe/checkout", privateResponse);
+  if (earlyAccessRouter) app.use(earlyAccessPath, earlyAccessRouter);
   app.use(createCorsMiddleware({ config: corsConfig }));
 
   // Stripe signature verification must see the exact request bytes. Mount
@@ -825,6 +828,11 @@ async function createProductionApp({ env = process.env, logger = console } = {})
     billingService: billing.billingService,
     env,
   });
+  const earlyAccess = await createEarlyAccessComposition({
+    env,
+    // Dedicated least-privilege pool (bizgenie_early_access_runtime); only built when the route is explicitly enabled.
+    pool: require("./src/activation/config").activationFlag(env, "EARLY_ACCESS_CAPTURE_ENABLED") ? require("./src/early-access/runtime").createEarlyAccessPool({ env }) : null,
+  });
   const paidBeta = await createPaidBetaProductionComposition({
     pool: brandBrainRepository.pool,
     env,
@@ -859,6 +867,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
       servicePrincipalVerifier,
       stripeSubscriptionService: stripe.stripeSubscriptionService,
       paidBetaCaptureService: paidBeta.service,
+      earlyAccessRouter: earlyAccess?.router,
       billing,
       billingRepository: billing.billingRepository,
       env,
