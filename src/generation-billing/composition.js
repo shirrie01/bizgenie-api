@@ -26,7 +26,8 @@ function createProductionReconciliation({ env = process.env, ledger, orchestrato
   const resolveProviderKey = async ({ tenantId, jobId }) => { const job = await jobRepository.getById(jobId); if (!job || job.tenant_id !== tenantId) throw new Error('JOB_UNAVAILABLE'); const k = PROVIDER_BY_CLASS[String(job.execution_class).split('.')[0]]; if (!k) throw new Error('PROVIDER_UNRESOLVED'); return k; };
   const adapters = { 'google-vertex-ai-veo': createVeoEvidenceAdapter({ provider: videoProvider, loadRecord: ({ generationId }) => videoRepository.getByGenerationId(generationId), verifyAsset: verifyVideoAsset, ...(now ? { now } : {}) }) };
   const evidenceVerifier = createEvidenceVerifier({ adapters, resolveProviderKey, audit, ...(now ? { now } : {}) });
-  const reconciler = composeReconciliation({ env, ledger, orchestrator, evidenceVerifier, GenerationReconciler });
+  const settleFence = verifyVideoAsset && typeof verifyVideoAsset.fenced === 'function' ? async ({ job, generationId }, settle) => { const record = await videoRepository.getByGenerationId(generationId); if (!record || record.tenant_id !== job.tenant_id || record.generation_job_id !== job.job_id) { const { VideoAssetUnavailableError } = require('../video-generation/assetProof'); throw new VideoAssetUnavailableError('RECORD_BINDING_MISMATCH'); } return verifyVideoAsset.fenced(record, { tenantId: job.tenant_id, jobId: job.job_id, projectId: job.project_id }, settle); } : null;
+  const reconciler = composeReconciliation({ env, ledger, orchestrator, evidenceVerifier, GenerationReconciler, settleFence });
   const jobLoader = async ({ tenantId, jobId }) => { const job = await jobRepository.getById(jobId); return job && job.tenant_id === tenantId ? job : null; };
   return Object.freeze({ reconciler, jobLoader });
 }

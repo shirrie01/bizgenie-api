@@ -104,6 +104,7 @@ async function createPremiumComposition({
     if (dispatchGuard) { for (const [name, svc] of [["text", text], ["image", creative && creative.imageService], ["video", creative && creative.videoService]]) { if (svc && (svc.dispatchGuard !== dispatchGuard)) throw new Error(`DISPATCH_GUARD_MISSING_ON_QUOTED_${name.toUpperCase()}`); } }
     const router = new QuotedExecutionRouter({ jobs, executionPolicy: generationExecutionPolicy, text, creative });
     generationWorker = new FencedGenerationWorker({ quoteService: generationQuoteService, provider: router, executionPolicy: generationExecutionPolicy });
+    if (creative && typeof creative.fenceVideoSettlement === "function") generationWorker.assetSettlementFence = (arg) => creative.fenceVideoSettlement(arg);
     if(founderAcceptance)generationWorker.providerScope=founderAcceptance.providerScopeFor(generationWorker,founderAcceptance.operationsForRow);
     else if (providerSpend || providerSpendOperations) {
       need(providerSpend && typeof providerSpendOperations === 'function', 'Monthly provider spend requires both approved durable ledger and operation authority');

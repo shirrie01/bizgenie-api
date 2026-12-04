@@ -98,12 +98,12 @@ async function reconcileTenantBatch({ reconciler, jobLoader, tenantId, limit = 2
 }
 
 // Closed-by-default composition. Returns null unless explicitly enabled. Enabled but incomplete -> throws at startup (never half-open). NOT called from createProductionApp.
-function composeReconciliation({ env = process.env, ledger, orchestrator, evidenceVerifier, GenerationReconciler } = {}) {
+function composeReconciliation({ env = process.env, ledger, orchestrator, evidenceVerifier, GenerationReconciler, settleFence = null } = {}) {
   if (env.BIZGENIE_RECONCILIATION_ENABLED !== 'true') return null;
   const minAgeMs = Number(env.BIZGENIE_RECONCILIATION_MIN_AGE_MS);
   if (!ledger || !orchestrator || typeof evidenceVerifier !== 'function' || typeof GenerationReconciler !== 'function') throw new Error('RECONCILIATION_COMPOSITION_INCOMPLETE');
   if (!Number.isSafeInteger(minAgeMs)) throw new Error('RECONCILIATION_MIN_AGE_INVALID');
-  return new GenerationReconciler({ ledger, orchestrator, minAgeMs, evidenceVerifier });
+  return new GenerationReconciler({ ledger, orchestrator, minAgeMs, evidenceVerifier, ...(settleFence ? { settleFence } : {}) });
 }
 
 module.exports = { PROVIDER_CAPABILITIES, EvidenceError, createEvidenceVerifier, createVeoEvidenceAdapter, reconcileTenantBatch, composeReconciliation, MAX_EVIDENCE_AGE_MS };

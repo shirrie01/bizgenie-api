@@ -22,13 +22,14 @@ class ReconciliationError extends Error { constructor(code) { super(code); this.
 class GenerationReconciler {
   // minAgeMs has NO default: how long a dispatch may legitimately stay in flight is an operational decision. It must be at least 60 s.
   // evidenceVerifier: async ({ tenantId, jobId, generationId, marker }) -> { verified: true, tenant_id, job_id, outcome: 'generated'|'not_generated', evidence_ref }. Optional only for inspect-only use.
-  constructor({ ledger, orchestrator, minAgeMs, maxBatch = 50, evidenceVerifier = null, now = () => new Date() } = {}) {
+  constructor({ ledger, orchestrator, minAgeMs, maxBatch = 50, evidenceVerifier = null, settleFence = null, now = () => new Date() } = {}) {
     if (!ledger || typeof ledger.listPending !== 'function' || typeof ledger.transition !== 'function') throw new TypeError('RECONCILER_LEDGER_REQUIRED');
     if (!orchestrator || typeof orchestrator.settleSuccessfulExecution !== 'function' || typeof orchestrator.releaseFailedExecution !== 'function') throw new TypeError('RECONCILER_ORCHESTRATOR_REQUIRED');
     if (!Number.isSafeInteger(minAgeMs) || minAgeMs < MIN_AGE_FLOOR_MS) throw new TypeError('RECONCILER_MIN_AGE_REQUIRED');
     if (!Number.isSafeInteger(maxBatch) || maxBatch < 1 || maxBatch > MAX_BATCH) throw new TypeError('RECONCILER_BATCH_INVALID');
     if (evidenceVerifier !== null && typeof evidenceVerifier !== 'function') throw new TypeError('RECONCILER_VERIFIER_INVALID');
-    Object.assign(this, { ledger, orchestrator, minAgeMs, maxBatch, evidenceVerifier, now });
+    if (settleFence !== null && typeof settleFence !== 'function') throw new TypeError('RECONCILER_FENCE_INVALID');
+    Object.assign(this, { ledger, orchestrator, minAgeMs, maxBatch, evidenceVerifier, settleFence, now });
   }
   // Read-only. Tenant scope is mandatory: there is no all-tenant scan.
   async listPending({ tenantId, limit = this.maxBatch } = {}) {
@@ -102,7 +103,7 @@ class GenerationReconciler {
     if (proof.outcome !== 'generated') throw new ReconciliationError('RECONCILE_EVIDENCE_UNVERIFIED');
     // Provider-reported generation is not customer output: the customer is debited only once the durable output exists. Otherwise the reservation stays held (poll persists it, then settles).
     if (!proof.outputPersisted) throw new ReconciliationError('RECONCILE_OUTPUT_NOT_PERSISTED');
-    try { await this.orchestrator.settleSuccessfulExecution({ job }); } catch (error) { throw error instanceof GenerationBillingAuthorityError ? error : new GenerationBillingUnavailableError(); }
+    try { const settle = () => this.orchestrator.settleSuccessfulExecution({ job }); if (this.settleFence) await this.settleFence({ job, generationId: marker.generation_id }, settle); else await settle(); } catch (error) { if (error && error.code === 'VIDEO_ASSET_UNAVAILABLE') throw new ReconciliationError('RECONCILE_OUTPUT_NOT_PERSISTED'); throw error instanceof GenerationBillingAuthorityError ? error : new GenerationBillingUnavailableError(); }
     const done = await this.ledger.transition({ ...key, from: ['accepted'], to: 'resolved_generated', evidenceRef: proof.evidenceRef });
     if (!done) { const now = await this.ledger.get(key); if (now && now.state === 'resolved_generated') return { job_id: job.job_id, state: now.state }; throw new ReconciliationError('RECONCILE_CONFLICT'); }
     return { job_id: job.job_id, state: done.state };

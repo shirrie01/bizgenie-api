@@ -15,6 +15,9 @@ class VideoGenerationService {
   timestamp(){ return this.now().toISOString(); }
   // Every customer debit for video passes through here first. No proof dependency configured => refuse (fail closed), never debit on a bare pointer.
   async verifyCompletedAsset(record,binding){ if(typeof this.assetProof!=="function") throw new VideoAssetUnavailableError("PROOF_NOT_CONFIGURED"); return this.assetProof(record,binding); }
+  // Verify + fence + debit in one step. The debit callback runs only while the proof holds for the pinned object generation.
+  async settleInTransaction(client,record,binding){ if(typeof this.assetProof!=="function"||typeof this.assetProof.lockedInTransaction!=="function") throw new VideoAssetUnavailableError("PROOF_NOT_CONFIGURED"); return this.assetProof.lockedInTransaction(client,record,binding); }
+  async settleWithAsset(record,binding,settle){ if(typeof this.assetProof!=="function"||typeof this.assetProof.fenced!=="function") throw new VideoAssetUnavailableError("PROOF_NOT_CONFIGURED"); return this.assetProof.fenced(record,binding,settle); }
   async get(generationId){ const record=await this.repository.getByGenerationId(generationId); if(!record) throw new VideoGenerationNotFoundError(generationId); return record; }
   async markFailed(generationId,code){ const record=await this.repository.getByGenerationId(generationId); if(!record||["completed","failed"].includes(record.status)) return record; const completedAt=this.timestamp(); try{return await this.repository.update(generationId,{status:"failed",error_code:code,updated_at:completedAt,completed_at:completedAt});}catch(_error){return null;} }
   async resolveContext(request){ try{return await resolveBrandBrainContext({repository:this.brandBrainRepository,projectId:request.project_id,brandId:request.brand_id,generationContext:{platform:request.platform,mediaType:"video"}});}catch(_error){throw new VideoContextUnavailableError();} }

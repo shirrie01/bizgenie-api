@@ -78,6 +78,8 @@ const NormalizedVideoAssetSourceSchema = z.object({
 const NormalizedVideoAssetSchema = NormalizedVideoAssetSourceSchema.extend({
   asset_id: identifier.optional(),
   byte_size: z.number().int().positive().optional(),
+  storage_generation: z.string().regex(/^[0-9]{1,32}$/).optional(),
+  provider_operation: z.string().trim().min(1).max(1_000).optional(),
 }).strict();
 
 const ProviderDiagnosticsSchema = z.object({
