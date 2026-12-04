@@ -1,7 +1,7 @@
 // BG-ACC05 C6: runtime role evidence tooling on DISPOSABLE PostgreSQL only (gated on TEST_DATABASE_URL). Creates throw-away roles in a throw-away database; touches no target.
 const assert = require('node:assert/strict'); const fs = require('node:fs'); const path = require('node:path');
 const { after, before, describe, it } = require('node:test'); const { Pool } = require('pg'); const { execFileSync } = require('node:child_process');
-const { collectRuntimeRoleEvidence, evaluateRuntimeRoleEvidence, probePoolIsolation } = require('../src/security/runtimeRoleEvidence');
+const { collectRuntimeRoleEvidence, evaluateRuntimeRoleEvidence, evaluateReadiness, probePoolIsolation } = require('../src/security/runtimeRoleEvidence');
 const URL_ = process.env.TEST_DATABASE_URL; const d = URL_ ? describe : describe.skip;
 const EXPECT = { appendOnlyTables: ['creative_quality_records'], mutableTables: [], requiredObjects: ['creative_quality_records'] };
 d('C6 runtime role evidence on disposable PostgreSQL', { concurrency: 1 }, () => {
@@ -49,12 +49,34 @@ d('C6 runtime role evidence on disposable PostgreSQL', { concurrency: 1 }, () =>
     const leaky = await probePoolIsolation(p, { rounds: 3 }); assert.equal(leaky.ok, false); assert.ok(leaky.leaks.length >= 1);
     await p.end();
   });
-  it('the operator CLI reads the URL only from a named env var, is read-only, refuses missing config, and never prints the URL', async () => {
-    const good = await mkRole('cli', 'nosuperuser nobypassrls inherit', ['grant bizgenie_creative_quality_runtime to $R']); const f = path.join(require('node:os').tmpdir(), `expect_${tag}.json`); fs.writeFileSync(f, JSON.stringify(EXPECT));
+  it('the operator CLI reads the URL only from a named env var, is read-only, refuses missing config, never prints the URL, and gives a READY verdict only for a complete declared profile', async () => {
+    await pool.query("create schema if not exists supabase_migrations; create table if not exists supabase_migrations.schema_migrations(version text primary key); insert into supabase_migrations.schema_migrations values('20261204090000') on conflict do nothing");
+    const good = await mkRole('cli', 'nosuperuser nobypassrls inherit', ['grant bizgenie_creative_quality_runtime to $R', 'grant usage on schema supabase_migrations to $R', 'grant select on supabase_migrations.schema_migrations to $R']);
+    const FULL = { control_profile: 'bizgenie-runtime-draft-v1', appendOnlyTables: ['creative_quality_records'], mutableTables: [], requiredObjects: ['creative_quality_records'], historyTable: 'supabase_migrations.schema_migrations', requiredMigrationVersions: ['20261204090000'] };
+    const write = (name, doc) => { const f = path.join(require('node:os').tmpdir(), `expect_${name}_${tag}.json`); fs.writeFileSync(f, typeof doc === 'string' ? doc : JSON.stringify(doc)); return f; }; const files = [];
     const run = (env, args) => { try { return { code: 0, out: execFileSync('node', [path.join(__dirname, '..', 'scripts', 'ops', 'runtime-role-evidence.js'), ...args], { env: { ...process.env, ...env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) }; } catch (e) { return { code: e.status, out: String(e.stdout || ''), err: String(e.stderr || '') }; } };
-    const ok = run({ RT_URL: urlFor(good) }, ['--url-env', 'RT_URL', '--expect', f]); assert.equal(ok.code, 0, ok.err); const j = JSON.parse(ok.out); assert.equal(j.ok, true); assert.equal(j.role, good); assert.ok(!ok.out.includes('pw_' + tag), 'no secret in output'); assert.ok(!ok.out.includes('postgres://'));
-    assert.equal(run({}, ['--url-env', 'RT_URL', '--expect', f]).code, 2); assert.equal(run({ RT_URL: urlFor(good) }, ['--url-env', 'lowercase', '--expect', f]).code, 2);
-    const su = await mkRole('clisu', 'superuser'); assert.equal(run({ RT_URL: urlFor(su) }, ['--url-env', 'RT_URL', '--expect', f]).code, 1);
-    fs.unlinkSync(f);
+    const cli = (doc, user = good, extra = []) => { const f = write('x' + files.length, doc); files.push(f); return run({ RT_URL: urlFor(user) }, ['--url-env', 'RT_URL', '--expect', f, ...extra]); };
+    // The exact reproducer: a valid runtime login and an EMPTY expectations document must never be green.
+    const empty = cli({}); assert.equal(empty.code, 4, empty.err); const ej = JSON.parse(empty.out); assert.equal(ej.ok, false); assert.equal(ej.readiness.verdict, 'INCOMPLETE'); const ec = ej.readiness.incomplete.map((x) => x.code);
+    for (const c of ['EXPECTATIONS_EMPTY', 'CONTROL_PROFILE_NOT_DECLARED', 'TABLE_EXPECTATIONS_MISSING', 'MIGRATION_HISTORY_TABLE_NOT_DECLARED', 'REQUIRED_MIGRATIONS_NOT_DECLARED']) assert.ok(ec.includes(c), c);
+    for (const doc of ['[]', 'null', '"x"']) assert.notEqual(cli(doc).code, 0, doc);
+    assert.equal(cli({ appendOnlyTables: ['creative_quality_records'] }).code, 4, 'tables alone are not a readiness profile');
+    assert.equal(cli({ ...FULL, control_profile: undefined }).code, 4); assert.equal(cli({ ...FULL, requiredMigrationVersions: [] }).code, 4); assert.equal(cli({ ...FULL, historyTable: undefined }).code, 4);
+    assert.equal(cli({ ...FULL, control_profile: undefined }).code, 4); assert.equal(cli({ ...FULL, requiredMigrationVersions: [] }).code, 4); assert.equal(cli({ ...FULL, historyTable: undefined }).code, 4);
+    assert.equal(cli({}, good, ['--role-only']).code, 4, 'role-only mode is never exit 0 for an empty document'); assert.equal(JSON.parse(cli({}, good, ['--role-only']).out).readiness.verdict, 'NOT_ASSESSED');
+    // Complete declared profile with real evidence: READY
+    const ok = cli(FULL); assert.equal(ok.code, 0, ok.err + ok.out.slice(0, 600)); const j = JSON.parse(ok.out); assert.equal(j.ok, true); assert.equal(j.readiness.verdict, 'READY'); assert.equal(j.role, good); assert.ok(!ok.out.includes('pw_' + tag), 'no secret in output'); assert.ok(j.evidence.tables[0].policies.length >= 1, 'policies attested');
+    // Evidence that fails is BLOCKED, not INCOMPLETE
+    assert.equal(JSON.parse(cli({ ...FULL, requiredMigrationVersions: ['20261209090000'] }).out).readiness.verdict, 'BLOCKED'); assert.equal(cli({ ...FULL, appendOnlyTables: ['creative_quality_records', 'no_such_table'] }).code, 1);
+    const f0 = files[0]; assert.equal(run({}, ['--url-env', 'RT_URL', '--expect', f0]).code, 2); assert.equal(run({ RT_URL: urlFor(good) }, ['--url-env', 'lowercase', '--expect', f0]).code, 2);
+    const su = await mkRole('clisu', 'superuser'); assert.equal(cli(FULL, su).code, 1);
+    for (const f of files) fs.unlinkSync(f);
+  });
+  it('evaluateReadiness: a clean role with no declarations is INCOMPLETE, never READY; unattested pool isolation is INCOMPLETE', async () => {
+    const good = await mkRole('rdy', 'nosuperuser nobypassrls inherit', ['grant bizgenie_creative_quality_runtime to $R']); const ev = await asRole(good, (c) => collectRuntimeRoleEvidence(c, { tables: EXPECT.appendOnlyTables }));
+    assert.equal(evaluateReadiness(ev, { ok: true, reused_connection_observed: true }, {}).verdict, 'INCOMPLETE'); assert.equal(evaluateReadiness(ev, { ok: true, reused_connection_observed: true }, undefined).ready, false);
+    const decl = { control_profile: 'bizgenie-runtime-draft-v1', appendOnlyTables: EXPECT.appendOnlyTables, historyTable: 'supabase_migrations.schema_migrations', requiredMigrationVersions: ['1'] };
+    assert.ok(evaluateReadiness(ev, null, decl).incomplete.some((x) => x.code === 'POOL_ISOLATION_NOT_ATTESTED')); assert.ok(evaluateReadiness(ev, { ok: false, reused_connection_observed: true }, decl).incomplete.some((x) => x.code === 'POOL_ISOLATION_NOT_ATTESTED'));
+    assert.equal(evaluateReadiness(null, { ok: true, reused_connection_observed: true }, decl).verdict, 'BLOCKED');
   });
 });

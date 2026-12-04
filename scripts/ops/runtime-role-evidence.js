@@ -2,10 +2,11 @@
 'use strict';
 // Operator tool (NOT run by Claude against any target): read-only runtime role evidence for the role in the connection string held in the named environment variable.
 //   node scripts/ops/runtime-role-evidence.js --url-env BIZGENIE_RUNTIME_DATABASE_URL --expect expectations.json
-// The URL is read from the environment variable NAME you pass; it is never printed or logged. Output is JSON evidence + findings; exit 0 only if every expectation holds.
+// The URL is read from the environment variable NAME you pass; it is never printed or logged. Output is JSON evidence + a READINESS verdict: READY (exit 0) only with a declared control_profile, declared tables, migration history, required versions and an attested pool-isolation probe, and no findings.
+// INCOMPLETE (exit 4) when any declaration or attestation is missing (an empty expectations document is always INCOMPLETE); BLOCKED (exit 1) when evidence fails. `--role-only` prints the partial role findings with readiness NOT_ASSESSED (never exit 0).
 const fs = require('node:fs');
 const { Pool } = require('pg');
-const { collectRuntimeRoleEvidence, evaluateRuntimeRoleEvidence, probePoolIsolation } = require('../../src/security/runtimeRoleEvidence');
+const { collectRuntimeRoleEvidence, evaluateReadiness, evaluateRuntimeRoleEvidence, probePoolIsolation } = require('../../src/security/runtimeRoleEvidence');
 async function main(argv) {
   const get = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : null; };
   const urlEnv = get('--url-env'); const expectFile = get('--expect');
@@ -20,10 +21,11 @@ async function main(argv) {
       await client.query('BEGIN READ ONLY');
       const evidence = await collectRuntimeRoleEvidence(client, { tables: [...(exp.appendOnlyTables || []), ...(exp.mutableTables || [])], requiredObjects: exp.requiredObjects || [], historyTable: exp.historyTable || null });
       await client.query('ROLLBACK');
-      const verdict = evaluateRuntimeRoleEvidence(evidence, exp);
       const isolation = await probePoolIsolation(pool, {});
-      const out = { generated_at: new Date().toISOString(), database: evidence.who.database, role: evidence.who.current_user, server_version_num: evidence.who.server_version_num, evidence, verdict, pool_isolation: isolation, ok: verdict.ok && isolation.ok };
-      process.stdout.write(JSON.stringify(out, null, 2) + '\n'); return out.ok ? 0 : 1;
+      const roleOnly = argv.includes('--role-only'); const readiness = evaluateReadiness(evidence, isolation, exp); const verdict = evaluateRuntimeRoleEvidence(evidence, exp && typeof exp === 'object' ? exp : {});
+      const code = roleOnly ? (verdict.ok && readiness.verdict !== 'BLOCKED' ? 4 : 1) : readiness.verdict === 'READY' ? 0 : readiness.verdict === 'BLOCKED' ? 1 : 4;
+      const out = { generated_at: new Date().toISOString(), database: evidence.who.database, role: evidence.who.current_user, server_version_num: evidence.who.server_version_num, evidence, verdict, pool_isolation: isolation, readiness: roleOnly ? { verdict: 'NOT_ASSESSED', ready: false, incomplete: readiness.incomplete, findings: readiness.findings } : readiness, ok: code === 0 };
+      process.stdout.write(JSON.stringify(out, null, 2) + '\n'); return code;
     } finally { client.release(); }
   } finally { await pool.end().catch(() => {}); }
 }
