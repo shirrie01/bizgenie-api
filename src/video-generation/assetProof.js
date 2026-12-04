@@ -12,7 +12,7 @@ function createVideoAssetProof({ mediaAssets, storage, timeoutMs = 10_000 } = {}
   if (!storage || typeof storage.statPreview !== "function") throw new TypeError("VIDEO_ASSET_PROOF_STORAGE_REQUIRED");
   const fail = (reason) => { throw new VideoAssetUnavailableError(reason); };
   // expected: the trusted binding (tenant/job from the frozen job; project from the job or record; operation from the marker when reconciling).
-  return async function verifyCompletedAsset(record, { tenantId, jobId, projectId, providerOperationId } = {}) {
+  async function verify(record, { tenantId, jobId, projectId, providerOperationId } = {}) {
     if (!record || typeof record !== "object" || !tenantId || !jobId) fail("BINDING_MISSING");
     if (record.status !== "completed") fail("RECORD_NOT_COMPLETED");
     if (record.tenant_id !== tenantId || record.generation_job_id !== jobId) fail("RECORD_BINDING_MISMATCH");
@@ -34,8 +34,33 @@ function createVideoAssetProof({ mediaAssets, storage, timeoutMs = 10_000 } = {}
     if (!stat || !Number.isFinite(stat.size) || stat.size <= 0) fail("OBJECT_EMPTY_OR_MISSING");
     if (row.byte_size && Number(row.byte_size) !== stat.size) fail("OBJECT_SIZE_MISMATCH");
     if (stat.mimeType && stat.mimeType !== row.mime_type) fail("OBJECT_MIME_MISMATCH");
-    return Object.freeze({ asset_id: row.asset_id, size: stat.size, storage_generation: stat.generation });
+    if (stat.generation === undefined || stat.generation === null || String(stat.generation) === "") fail("OBJECT_GENERATION_MISSING");
+    // Metadata alone is not access: read the first bytes of THIS exact object generation (ifGenerationMatch). A denied or substituted object fails here.
+    if (typeof storage.openPreview !== "function") fail("BYTE_ACCESS_UNAVAILABLE");
+    let body;
+    try {
+      body = await storage.openPreview({ key: row.storage_key, generation: String(stat.generation), range: { partial: true, start: 0, end: 0 }, signal: AbortSignal.timeout(timeoutMs) });
+      if (!body || (body.status !== 200 && body.status !== 206)) fail("OBJECT_BYTES_UNREADABLE");
+      const reader = body.body && body.body.getReader ? body.body.getReader() : null; if (!reader) fail("OBJECT_BYTES_UNREADABLE");
+      let first; try { first = await reader.read(); } finally { try { await reader.cancel(); } catch (_e) { /* best effort */ } }
+      if (!first || first.done || !first.value || first.value.length < 1) fail("OBJECT_BYTES_UNREADABLE");
+    } catch (error) { if (error instanceof VideoAssetUnavailableError) throw error; fail("OBJECT_BYTES_UNREADABLE"); }
+    return Object.freeze({ asset_id: row.asset_id, project_id: record.project_id, size: stat.size, storage_generation: String(stat.generation) });
+  }
+  // Settlement fence: prove, then hold a shared lock on the active media_assets row (any BizGenie delete/revoke/replace of the row blocks until we finish),
+  // re-prove the SAME object generation inside the lock, and only then run the debit. Objects are immutable per asset id, so BizGenie-side substitution/deletion is fenced.
+  // It cannot stop an out-of-band bucket deletion; that needs a bucket retention policy (operator gate).
+  verify.fenced = async (record, binding, settle) => {
+    if (typeof settle !== "function") throw new TypeError("VIDEO_ASSET_FENCE_SETTLE_REQUIRED");
+    const first = await verify(record, binding);
+    if (typeof mediaAssets.withSharedAssetLock !== "function") fail("FENCE_UNAVAILABLE");
+    return mediaAssets.withSharedAssetLock({ assetId: first.asset_id, tenantId: binding.tenantId, projectId: record.project_id }, async () => {
+      let second; try { second = await verify(record, binding); } catch (error) { throw error; }
+      if (second.asset_id !== first.asset_id || second.storage_generation !== first.storage_generation) fail("OBJECT_GENERATION_CHANGED");
+      return settle();
+    }).catch((error) => { if (error instanceof VideoAssetUnavailableError) throw error; if (error && error.code === "MEDIA_ASSET_UNAVAILABLE") fail("ASSET_ROW_MISSING_OR_INACTIVE"); throw error; });
   };
+  return verify;
 }
 
 module.exports = { createVideoAssetProof, VideoAssetUnavailableError };

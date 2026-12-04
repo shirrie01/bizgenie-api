@@ -5,7 +5,8 @@ const { InMemoryMediaAssetRepository } = require('../../src/media/repository');
 const { createVideoAssetProof } = require('../../src/video-generation/assetProof');
 function proofFixture({ bucket = 'bz-media-test' } = {}) {
   const mediaAssets = new InMemoryMediaAssetRepository(); const objects = new Map();
-  const storage = { bucket, stats: 0, async statPreview({ key }) { this.stats++; const o = objects.get(key); if (!o) throw new Error('storage 404'); if (o.denied) throw new Error('storage 403'); return { size: o.size, mimeType: o.mimeType, generation: '1' }; } };
+  const storage = { bucket, stats: 0, async statPreview({ key }) { this.stats++; const o = objects.get(key); if (!o) throw new Error('storage 404'); if (o.denied) throw new Error('storage 403'); return { size: o.size, mimeType: o.mimeType, generation: String(o.generation || 1) }; },
+    async openPreview({ key, generation }) { this.reads = (this.reads || 0) + 1; const o = objects.get(key); if (!o || o.denied || o.bytesDenied) return new Response('denied', { status: 403 }); if (String(o.generation || 1) !== String(generation)) return new Response('gone', { status: 412 }); return new Response(new Uint8Array([1, 2, 3]), { status: 206 }); } };
   const verify = createVideoAssetProof({ mediaAssets, storage });
   // Persist a consistent asset (row + object) for `record` and return the pointer the durable record would carry. `over` lets a test tamper with one fact.
   function seedNow(record, over = {}) {

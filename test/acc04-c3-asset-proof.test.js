@@ -96,3 +96,19 @@ test('reconciler: a completed row pointing at a deleted/stale object is held (no
   rec.asset = px.seedNow(rec, { assetId: undefined }); assert.equal((await mk(px.verify).resolveAccepted({ job: job() })).state, 'resolved_generated'); assert.deepEqual(f.types(), ['debit', 'reservation']);
   assert.equal((await mk(px.verify).resolveAccepted({ job: job() }).catch((e) => e.code)) !== undefined, true); assert.deepEqual(f.types(), ['debit', 'reservation'], 'idempotent');
 });
+
+// ---- BG-ACC05: byte access at the pinned generation, and the proof-to-debit fence
+test('metadata alone is not access: a store that stats fine but denies the generation-pinned read, or lacks a read path, is refused', async () => {
+  for (const [over, why] of [[{ object: { bytesDenied: true } }, 'OBJECT_BYTES_UNREADABLE']]) { const px = proofFixture(); const r = mkRec(); r.asset = await px.seed(r, over); await assert.rejects(px.verify(r, bind), reason(why)); }
+  const noRead = proofFixture(); const r2 = mkRec(); r2.asset = await noRead.seed(r2); delete noRead.storage.openPreview; await assert.rejects(noRead.verify(r2, bind), reason('BYTE_ACCESS_UNAVAILABLE'));
+  const ok = proofFixture(); const r3 = mkRec(); r3.asset = await ok.seed(r3); assert.equal((await ok.verify(r3, bind)).storage_generation, '1'); assert.ok(ok.storage.reads >= 1);
+});
+test('fence: an object substituted (new generation) or removed between proof and debit never reaches the debit', async () => {
+  for (const mutate of [(px, key) => px.objects.set(key, { size: 4096, mimeType: 'video/mp4', generation: 2 }), (px, key) => px.objects.delete(key)]) {
+    const { f, h, px, app } = await routerHarness(); const row = [...px.mediaAssets.assets.values()][0]; let armed = true; const read = px.storage.openPreview.bind(px.storage);
+    px.storage.openPreview = async (a) => { const res = await read(a); if (armed) { armed = false; mutate(px, row.storage_key); } return res; }; // mutation lands after the first proof, before the fenced re-proof
+    const res = await request(app).get('/v/gen-v1'); assert.equal(res.status, 503); assert.equal(res.body.error.code, 'VIDEO_ASSET_UNAVAILABLE'); assert.deepEqual(f.types(), ['reservation'], 'no debit'); assert.equal(h.records.get('gen-v1').status, 'completed');
+  }
+  // the same boundary without a fence-capable repository fails closed
+  const n = await routerHarness(); Object.defineProperty(n.px.mediaAssets, 'withSharedAssetLock', { value: undefined }); assert.equal((await request(n.app).get('/v/gen-v1')).status, 503); assert.deepEqual(n.f.types(), ['reservation']);
+});

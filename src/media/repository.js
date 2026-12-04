@@ -40,6 +40,8 @@ class InMemoryMediaAssetRepository extends MediaAssetRepository {
     return [...this.assets.values()].filter(a=>a.generation_job_id===jobId&&a.tenant_id===tenantId&&a.project_id===projectId&&a.source_kind==='generated'&&a.status==='active').slice(0,2).map(copy);
   }
 
+  async withSharedAssetLock({ assetId, tenantId, projectId }, fn) { const a = await this.findOwned({ assetId, tenantId, projectId }); if (!a) { const e = new MediaPersistenceError(); e.code = "MEDIA_ASSET_UNAVAILABLE"; throw e; } return fn(); } // in-memory double: single-threaded, no concurrent writer to fence
+
   async findOwned({ assetId, tenantId, projectId }) {
     const asset = this.assets.get(assetId);
     if (!asset || asset.tenant_id !== tenantId || asset.project_id !== projectId || asset.status !== "active") return null;
@@ -177,6 +179,22 @@ class PostgresMediaAssetRepository extends MediaAssetRepository {
   async findGeneratedForJob({jobId,tenantId,projectId}) {
     try {const r=await this.pool.query("select * from public.media_assets where generation_job_id=$1 and tenant_id=$2 and project_id=$3 and source_kind='generated' and status='active' order by asset_id limit 2",[jobId,tenantId,projectId]);return r.rows.map(row=>this.toAsset(row));}
     catch {throw new MediaPersistenceError();}
+  }
+
+  // Shared row lock held across `fn` (the debit): a concurrent delete/revoke/replace UPDATE of this asset row waits until fn finishes. Fails if the row is not active.
+  async withSharedAssetLock({ assetId, tenantId, projectId }, fn) {
+    let client;
+    try { client = await this.pool.connect(); await client.query("BEGIN"); } catch (_e) { try { client?.release(); } catch (_x) { /* ignore */ } throw new MediaPersistenceError(); }
+    let result; let failure = null;
+    try {
+      const locked = await client.query("SELECT 1 FROM public.media_assets WHERE asset_id = $1 AND tenant_id = $2 AND project_id = $3 AND status = 'active' FOR SHARE", [assetId, tenantId, projectId]);
+      if (!locked.rows[0]) { const e = new MediaPersistenceError(); e.code = "MEDIA_ASSET_UNAVAILABLE"; throw e; }
+      result = await fn();
+    } catch (error) { failure = error; }
+    try { await client.query(failure ? "ROLLBACK" : "COMMIT"); } catch (_e) { failure = failure || new MediaPersistenceError(); }
+    client.release();
+    if (failure) throw failure;
+    return result;
   }
 
   async findOwned({ assetId, tenantId, projectId }) {
