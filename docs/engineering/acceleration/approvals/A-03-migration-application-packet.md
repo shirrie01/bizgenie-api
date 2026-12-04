@@ -3,7 +3,7 @@
 Status: **no approval exists; nothing has been applied to any database.** Source only. A0/A1 LOCKED; A2 HOLD; incremental spend GBP 0.
 
 ## 1. Exact scope
-Six additive draft migrations, in this order, and nothing else:
+Seven additive draft migrations, in this order, and nothing else (items 1-6 below; **item 7, the dispatch-marker table, is described in `A-03-addendum-dispatch-markers.md` and applies only together with mounting the ledger**; see section 8 for the exact manifest):
 | # | File | Effect |
 |---|---|---|
 | 1 | `20261204090000_create_creative_quality_records.sql` | creates `public.creative_quality_records` (append-only, RLS forced), schema `creative_quality_private`, NOLOGIN role `bizgenie_creative_quality_runtime` (cluster-global) with `usage` on `public` and select+insert on the table |
@@ -35,7 +35,7 @@ One operator identity able to run DDL and `CREATE ROLE` on the target (owner-lev
 
 ## 6. Preconditions
 1. Independent (Codex) verdict on the exact code head, hosted CI SUCCESS on it (current verified head `f87503890c7832229808731e687b244b0d46894b`, run 47077122694, before any later commit).
-2. Rehearsal evidence: PG17.12, 45 migrations, 54 checks, chain `da0e8412e336a4c9be1e919c1365c51ddc97f0cee068bc36f8748822a63e5e09` (`PG17_REHEARSAL.md`).
+2. Rehearsal evidence (RECOMPUTED 2026-12-04 at the #314 migration set, supersedes the earlier 45-migration chain `da0e8412…` and the ACC-03 46-migration chain `92a2f257…`, which predates the item 7 edit): PG17.12, **46 migrations**, 54 draft checks, ok, chain `1da72a3905636dcac1c171918d4f0a5ead3c02480d5fdf01581aff9dbc44fb05` (`docs/engineering/acceleration/evidence/pg17-rehearsal-acc04-c3-runtime-closure.json`). Disposable local container, no cloud, £0. Any later edit to a migration file invalidates this chain.
 3. A restorable backup or point-in-time recovery confirmed by the operator, timestamped.
 4. Founder confirms the application code that writes `internal_release_path` provenance is NOT deployed against the target before step 4 of section 1 is applied (it is not mounted today).
 5. Maintenance window agreed for the lock exposure.
@@ -51,3 +51,16 @@ Use the ROLLBACK NOTE in each migration, in reverse order (09, 08, 07, 06, 05, 0
 
 ## 10. Remaining risks
 Quality scope is chosen by the trusted server (compromised runtime login can choose another tenant); owner/superuser can TRUNCATE provenance; lock duration unmeasured on real data volumes; no dedicated runtime login exists yet; the application is not wired to use any of this (A-05 hosted activation is separate and on HOLD).
+
+## 8. Exact manifest (recomputed; sha256 of each file at the #314 migration set)
+| # | File | sha256 |
+|---|---|---|
+| 1 | `20261204090000_create_creative_quality_records.sql` | `32dacc592eac68c8d5af8796d443b6e492175d20e964e06e03403fb23799fc1c` |
+| 2 | `20261205090000_extend_customer_media_intakes.sql` | `8194741b1fb2ff54d5da55e812bdb259f38c42cf600a5ee81a2bbf6d64165951` |
+| 3 | `20261206090000_add_media_asset_internal_release_path.sql` | `95a91f9406cf27dbb0f0a3f8c418f11078b655986312b508ef8fcfaa2ef87104` |
+| 4 | `20261207090000_add_reference_release_registry_and_tombstones.sql` | `cd545f2b396aa2a203862bbbb9f003825bbb7fbf5081ebd5990fb80f635ca609` |
+| 5 | `20261208090000_add_quality_evidence_expiry_and_roster_digest.sql` | `99f6048567052b99e0da1875788a8a9b940ca5932f6bd4b471821f59d3abf7f5` |
+| 6 | `20261209090000_scope_creative_quality_records_rls.sql` | `c54ffba149e70983521e3e26736dd365cd744ad7a5eacf1b57c1464292802139` |
+| 7 | `20261210090000_create_generation_dispatch_markers.sql` (`result_ref` 1..1000) | `ecc77ed3eb389fd933ce0a910a74d6388870fdcd46b818401e218faedbf3b105` |
+
+Rehearsal result: all 46 files apply in order on PostgreSQL 17.12 with legacy rows intact; 11 files newer than 20261031 are listed as new. Target schema state is unknown and is NOT assumed: complete `A-03-TARGET-SCHEMA-AND-BACKUP-CHECKLIST.md` first. If `generation_dispatch_markers` already exists with the 200-character constraint, item 7 is not applicable and a separately approved additive migration is required. Nothing in this packet has been applied to any target database.
