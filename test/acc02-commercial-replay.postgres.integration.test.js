@@ -10,7 +10,7 @@ const NOW = '2026-08-23T12:00:00.000Z'; const AUTH = '11111111-1111-4111-8111-11
 const jobObject = (id, tenant = 'tenant_a', project = 'project_a') => ({ job_id: id, tenant_id: tenant, project_id: project, execution_class: 'video.normal', actor_correlation: { kind: 'customer', auth_user_id: AUTH }, request_correlation_id: `corr_${id}`, idempotency_key: `job_request_${id}`, created_at: NOW, allowed_scopes: ['generation:execute'] });
 d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 1 }, () => {
   let admin, pool, db, repository, service, clock;
-  const names = ['job_1', 'job_2', 'job_3', 'job_4', 'job_5', 'job_6'];
+  const names = ['job_1', 'job_2', 'job_3', 'job_4', 'job_5', 'job_6', 'job_7'];
   let ledger; // ONE ledger shared by orchestrators and provider guards (same object, as the router now enforces)
   const mk = (l = ledger) => new GenerationBillingOrchestrator({ billingService: new BillingService({ repository: new PostgresBillingRepository({ pool, now: () => new Date(NOW) }), now: () => new Date(NOW) }), dispatchLedger: l, logger: { error() {} } });
   const entries = async (job) => (await pool.query("select entry_type from credit_ledger where tenant_id='tenant_a' and generation_id=$1 order by entry_type", [job])).rows.map((r) => r.entry_type);
@@ -161,6 +161,25 @@ d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 
     assert.deepEqual(await entries('job_6'), ['debit', 'reservation']); assert.equal(stats.submits, 1);
     await assert.rejects(svc.recoverAccepted('gen-veo205', jobObject('job_6', 'tenant_b', 'project_b')), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
     const row = (await pool.query("select provider_job_id, project_id, tenant_id from video_generations where generation_id='gen-veo205'")).rows[0]; assert.equal(row.provider_job_id, OP); assert.equal(row.tenant_id, 'tenant_a');
+  });
+  it('recovery after settlement on real PostgreSQL: accepted video, row write fails, debit + accepted->resolved_generated committed, database restart, fresh orchestrator repairs the queued row from the same operation; one submission, one debit', async () => {
+    const { execSync } = require('node:child_process'); const { PostgresVideoGenerationRepository } = require('../src/video-generation/repository'); const { VideoGenerationService } = require('../src/video-generation/service');
+    const request = { generation_id: 'gen-rs', execution_id: 'exec-rs', transaction_correlation_id: 'corr-rs', user_id: AUTH, project_id: 'project_a', topic: 'synthetic', video_purpose: 'teaser', quality: 'normal', aspect_ratio: '16:9', duration_seconds: 8 };
+    const stats = { submits: 0, done: false }; const provider = { submit: async () => { stats.submits++; return { provider: 'synthetic', provider_job_id: 'op-rs', provider_model: 'm1' }; }, poll: async (r) => (stats.done ? { status: 'completed', provider: 'synthetic', provider_job_id: r.provider_job_id, provider_model: 'm1', asset_source: { location: 'gs://b/x.mp4', mime_type: 'video/mp4', duration_seconds: 8, container: 'mp4' } } : { status: 'processing', provider: 'synthetic', provider_job_id: r.provider_job_id, provider_model: 'm1' }) };
+    const build = (l, failFirst) => { const repo = new PostgresVideoGenerationRepository({ pool }); if (failFirst) { const u = repo.update.bind(repo); let n = 0; repo.update = async (...a) => { if (a[1].status === 'submitted' && n++ === 0) throw new Error('db write failed'); return u(...a); }; }
+      const svc = new VideoGenerationService({ repository: repo, provider, assetStore: {}, referenceAssetLoader: {}, brandBrainRepository: {}, dispatchGuard: { ledger: l } }); svc.resolveContext = async () => ({}); svc.resolveProviderInputs = async () => ({ inputImage: undefined, referenceAssets: [] }); svc.persistCompletedAsset = async () => ({ location: 'gs://b/x.mp4', mime_type: 'video/mp4', duration_seconds: 8, container: 'mp4' }); return svc; };
+    const run = (svc, l, o) => o.beginExecution({ job: jobObject('job_7'), expectedExecutionClass: 'video.normal', operation: () => svc.submit(request, { job: jobObject('job_7') }), resumeIfNotDispatched: l, recover: () => svc.recoverAccepted('gen-rs', jobObject('job_7')) });
+    await assert.rejects(run(build(ledger, true), ledger, mk()), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
+    await mk().settleSuccessfulExecution({ job: jobObject('job_7') }); assert.ok(await ledger.transition({ tenantId: 'tenant_a', jobId: 'job_7', from: ['accepted'], to: 'resolved_generated', evidenceRef: 'google-vertex-ai-veo:' + 'a'.repeat(32) }));
+    const row = async () => (await pool.query("select status, provider_job_id from video_generations where generation_id='gen-rs'")).rows[0];
+    assert.deepEqual(await row(), { status: 'queued', provider_job_id: null }); assert.equal((await ledger.get({ tenantId: 'tenant_a', jobId: 'job_7' })).state, 'resolved_generated'); assert.deepEqual(await entries('job_7'), ['debit', 'reservation']);
+    const restart = process.env.TEST_DB_RESTART_CMD; if (restart) { await pool.end().catch(() => {}); execSync(restart, { stdio: 'ignore' }); const u2 = new URL(URL_); u2.pathname = `/${db}`; for (let i = 0; i < 60; i++) { try { pool = new Pool({ connectionString: u2.toString(), max: 24 }); pool.on('error', () => {}); await pool.query('select 1'); break; } catch (_e) { await pool?.end().catch(() => {}); await new Promise((r) => setTimeout(r, 500)); } } } else console.log('# NOTE: TEST_DB_RESTART_CMD not set; database restart not exercised');
+    const fl = new PostgresDispatchLedger({ pool, bindingId: 'pg-test' }); ledger = fl; const svc = build(fl, false);
+    for (let i = 0; i < 2; i++) { const rec = await run(svc, fl, mk(fl)); assert.equal(rec.provider_job_id, 'op-rs'); }
+    assert.deepEqual(await row(), { status: 'submitted', provider_job_id: 'op-rs' }); assert.equal(stats.submits, 1);
+    stats.done = true; assert.equal((await svc.poll('gen-rs')).status, 'completed'); for (let i = 0; i < 3; i++) await mk(fl).settleSuccessfulExecution({ job: jobObject('job_7') });
+    assert.deepEqual(await entries('job_7'), ['debit', 'reservation']); assert.equal(stats.submits, 1);
+    await assert.rejects(svc.recoverAccepted('gen-rs', jobObject('job_7', 'tenant_b', 'project_b')), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
   });
   it('C3 production composition on real PostgreSQL: composed ledger, accepted video with failed record write, database restart, closed reconciler settles exactly once from provider-verified evidence', async () => {
     const { execSync } = require('node:child_process'); const { PostgresVideoGenerationRepository } = require('../src/video-generation/repository'); const { VideoGenerationService } = require('../src/video-generation/service');
