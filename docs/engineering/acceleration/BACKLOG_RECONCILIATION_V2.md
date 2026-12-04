@@ -31,7 +31,7 @@ Ancestry against #333 (`git merge-base --is-ancestor`): **36 ancestors** (the 34
 |---|---|---|---|---|---|---|
 | #90 | `b17e4b5b` | main | 8 success | conflicts with #96 (`site/assets/site.js`, `site/config.mjs`, QA) | none found | public lead-capture reconciliation; in Codex candidate |
 | #95 | `98585c21` | main | 6 success | ancestor of #97 and #98 | 7204872982, 7242451783, 7242604005 | opt-in release profile |
-| #96 | `500c512c` | main | 8 success | conflicts with #90 | 7204872982, 7205088849 | early-access website receipt; paired with API #272; **not in Codex candidate as described** |
+| #96 | `500c512c` | main | 8 success | conflicts with #90 | 7204872982, 7205088849 | early-access website receipt; paired with API #272; not mentioned in Codex's candidate description (#90/#98) |
 | #97 | `0b4df0dc` | main | 6 success | ⊂ #98 | 7242950775 | stage-aware gate |
 | #98 | `07e702a7` | main | 6 success | contains #95, #97 | 7295052113, 7324490270 | pinned fail-closed campaign create; in Codex candidate |
 | #99 | `7dbd944c` | main | 6 success | ⊂ #100 ⊂ #101 | 7355090342, 7360638983 | Insights workspace scope |
