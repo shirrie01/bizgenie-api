@@ -146,7 +146,7 @@ class GoogleCloudMediaStorage {
     });
     const result = await response.json();
     if (result?.bucket !== this.bucket || result?.name !== key) throw new MediaPersistenceError();
-    return { byteSize: Number(result.size || body.length) };
+    return { byteSize: Number(result.size || body.length), ...(/^[0-9]{1,32}$/.test(String(result.generation ?? "")) ? { generation: String(result.generation) } : {}) };
   }
 
   async copyObject({ source, destinationKey, allowedSourcePrefix }) {
@@ -171,7 +171,7 @@ class GoogleCloudMediaStorage {
         if (result.resource?.bucket !== this.bucket || result.resource?.name !== destinationKey) {
           throw new MediaPersistenceError();
         }
-        return { byteSize: Number(result.resource.size) || undefined };
+        return { byteSize: Number(result.resource.size) || undefined, ...(/^[0-9]{1,32}$/.test(String(result.resource.generation ?? "")) ? { generation: String(result.resource.generation) } : {}) };
       }
       token = result?.rewriteToken;
       if (typeof token !== "string" || !token.trim()) throw new MediaPersistenceError();
@@ -281,6 +281,11 @@ class DurableMediaAssetStore {
       if (this.mediaKind === "video" && (this.requireVideoValidation || this.videoInspector)) {
         measured = await this.validateStoredVideo(key, input.expected);
         stored = { ...stored, byteSize: measured.byte_size };
+        // The bytes just measured must still be the generation this write created (a same-key replacement between write and measurement is refused).
+        if (stored.generation && typeof this.storage.statPreview === "function") {
+          let again; try { again = await this.storage.statPreview({ key, signal: AbortSignal.timeout(10_000) }); } catch { again = null; }
+          if (!again || String(again.generation) !== stored.generation) { try { await this.storage.delete({ key }); } catch { /* best effort */ } throw new MediaPersistenceError(); }
+        }
       }
     }
     try {
@@ -316,6 +321,9 @@ class DurableMediaAssetStore {
         ...(asset.duration_seconds ? { duration_seconds: asset.duration_seconds } : {}),
         ...(asset.byte_size ? { byte_size: asset.byte_size } : {}),
         ...(this.mediaKind === "video" ? { container: "mp4" } : {}),
+        // Trusted write receipt (video only): the storage generation this write created and the provider operation it belongs to. Settlement requires both (assetProof).
+        ...(this.mediaKind === "video" && stored.generation ? { storage_generation: stored.generation } : {}),
+        ...(this.mediaKind === "video" && lineage.provider_job_id ? { provider_operation: String(lineage.provider_job_id).slice(0, 1000) } : {}),
       };
     } catch (error) {
       await this.storage.delete({ key });

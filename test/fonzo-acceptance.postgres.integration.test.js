@@ -138,7 +138,7 @@ const profiles = {
     const confirmed = await q.confirm(actor, quote.quote_id, { idempotency_key: randomUUID(), max_credits: price, confirmed: true });
     const adapter = step.execution_class === 'image.normal' ? p.image : p.video;
     // The image adapter is built without the durable execution policy (as in the existing quoted-image proof); video shares it.
-    const worker = step.execution_class === 'image.normal' ? new FencedGenerationWorker({ quoteService: q, provider: adapter }) : new FencedGenerationWorker({ quoteService: q, provider: adapter, executionPolicy: p.policy });
+    const worker = step.execution_class === 'image.normal' ? new FencedGenerationWorker({ quoteService: q, provider: adapter }) : new FencedGenerationWorker({ quoteService: q, provider: adapter, executionPolicy: p.policy }); if (typeof adapter.fenceVideoSettlement === 'function') worker.assetSettlementFence = (a) => adapter.fenceVideoSettlement(a);
     const claim = await worker.claim(confirmed.job_id);
     let run = await worker.run(claim);
     if (run.status === 'recovery_required') run = await worker.reconcile(claim);

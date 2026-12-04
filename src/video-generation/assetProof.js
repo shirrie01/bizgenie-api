@@ -28,6 +28,9 @@ function createVideoAssetProof({ mediaAssets, storage, timeoutMs = 10_000 } = {}
     if (row.generation_job_id !== jobId || row.generation_id !== record.generation_id) fail("ASSET_LINEAGE_MISMATCH");
     if (pointer.location !== `gs://${row.storage_bucket}/${row.storage_key}`) fail("ASSET_LOCATION_MISMATCH");
     if (pointer.mime_type !== row.mime_type) fail("ASSET_MIME_MISMATCH");
+    // Trusted write receipt, persisted with the record when the object was written: the storage generation that write created and the provider operation it belongs to.
+    if (typeof pointer.storage_generation !== "string" || !/^[0-9]{1,32}$/.test(pointer.storage_generation)) fail("WRITE_RECEIPT_GENERATION_MISSING");
+    if (typeof pointer.provider_operation !== "string" || pointer.provider_operation !== record.provider_job_id || (providerOperationId && pointer.provider_operation !== providerOperationId)) fail("WRITE_RECEIPT_OPERATION_MISMATCH");
     if (storage.bucket !== undefined && storage.bucket !== row.storage_bucket) fail("ASSET_BUCKET_MISMATCH");
     let stat;
     try { stat = await storage.statPreview({ key: row.storage_key, signal: AbortSignal.timeout(timeoutMs) }); } catch (_e) { fail("OBJECT_UNREADABLE"); }
@@ -35,6 +38,8 @@ function createVideoAssetProof({ mediaAssets, storage, timeoutMs = 10_000 } = {}
     if (row.byte_size && Number(row.byte_size) !== stat.size) fail("OBJECT_SIZE_MISMATCH");
     if (stat.mimeType && stat.mimeType !== row.mime_type) fail("OBJECT_MIME_MISMATCH");
     if (stat.generation === undefined || stat.generation === null || String(stat.generation) === "") fail("OBJECT_GENERATION_MISSING");
+    // The object now in the bucket must be the exact generation written for this operation, even when size and MIME are identical (same-key replacement).
+    if (String(stat.generation) !== pointer.storage_generation) fail("OBJECT_GENERATION_MISMATCH");
     // Metadata alone is not access: read the first bytes of THIS exact object generation (ifGenerationMatch). A denied or substituted object fails here.
     if (typeof storage.openPreview !== "function") fail("BYTE_ACCESS_UNAVAILABLE");
     let body;
@@ -59,6 +64,16 @@ function createVideoAssetProof({ mediaAssets, storage, timeoutMs = 10_000 } = {}
       if (second.asset_id !== first.asset_id || second.storage_generation !== first.storage_generation) fail("OBJECT_GENERATION_CHANGED");
       return settle();
     }).catch((error) => { if (error instanceof VideoAssetUnavailableError) throw error; if (error && error.code === "MEDIA_ASSET_UNAVAILABLE") fail("ASSET_ROW_MISSING_OR_INACTIVE"); throw error; });
+  };
+  // Quoted-worker settlement: the caller already holds a transaction (`client`) in which the debit will be appended. Prove, take a shared lock on the active media row in THAT
+  // transaction (blocks any BizGenie delete/revoke/replace until the debit commits or rolls back), re-prove the same write-receipt generation, then return; the caller debits.
+  verify.lockedInTransaction = async (client, record, binding) => {
+    const first = await verify(record, binding);
+    let locked; try { locked = await client.query("SELECT 1 FROM public.media_assets WHERE asset_id = $1 AND tenant_id = $2 AND project_id = $3 AND status = 'active' FOR SHARE", [first.asset_id, binding.tenantId, record.project_id]); } catch (_e) { fail("FENCE_UNAVAILABLE"); }
+    if (!locked.rows[0]) fail("ASSET_ROW_MISSING_OR_INACTIVE");
+    const second = await verify(record, binding);
+    if (second.asset_id !== first.asset_id || second.storage_generation !== first.storage_generation) fail("OBJECT_GENERATION_CHANGED");
+    return second;
   };
   return verify;
 }

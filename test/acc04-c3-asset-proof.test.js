@@ -65,7 +65,7 @@ test('proof positive control, then each missing / deleted / stale / mismatched /
 async function routerHarness(seedOver) {
   const f = await fixture(); const provider = { submits: 0, async submit() { provider.submits++; return { provider: 'synthetic', provider_job_id: OP, provider_model: 'm' }; }, async poll(r) { return { status: 'completed', provider: 'synthetic', provider_job_id: r.provider_job_id, provider_model: 'm', asset_source: { location: 'gs://p/x.mp4', mime_type: 'video/mp4', duration_seconds: 8, container: 'mp4' } }; } };
   const h = videoService(provider, { ledger: f.ledger }); const px = proofFixture(); h.service.assetProof = px.verify;
-  h.service.persistCompletedAsset = async (rec) => px.seedNow({ tenant_id: rec.tenant_id, project_id: rec.project_id, generation_job_id: rec.generation_job_id, generation_id: rec.generation_id }, seedOver || {});
+  h.service.persistCompletedAsset = async (rec) => px.seedNow({ tenant_id: rec.tenant_id, project_id: rec.project_id, generation_job_id: rec.generation_job_id, generation_id: rec.generation_id, provider_job_id: rec.provider_job_id }, seedOver || {});
   await begin(h, f.worker()); await h.service.poll('gen-v1'); assert.equal(h.records.get('gen-v1').status, 'completed'); const app = express(); app.use((_q, res, next) => { res.locals.generationJob = job(); next(); }); app.use('/v', createVideoGenerationRouter({ service: h.service, generationBillingOrchestrator: f.worker(), logger: { info() {}, warn() {}, error() {} } }));
   return { f, h, px, provider, app };
 }

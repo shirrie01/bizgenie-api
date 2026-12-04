@@ -19,6 +19,13 @@ class ExistingCreativeServicesAdapter{
   if(job.execution_class==='image.normal'&&profile.reference_bindings?.length){if(!this.referenceIntakeService)throw new QuoteError('REFERENCE_DELIVERY_UNAVAILABLE',503);const provider=Object.create(this.rawImageProvider);provider.referenceAssetLoader={load:async request=>{const pin=profile.reference_bindings.find(r=>r.asset_id===request.asset_id);if(!pin||request.tenant_id!==job.tenant_id||request.project_id!==job.project_id||request.brand_id!==job.brand_id)throw new QuoteError('RESOURCE_NOT_AVAILABLE',404);const r=await this.referenceIntakeService.referenceForGeneration({kind:'customer',auth_user_id:job.actor_correlation.auth_user_id},pin.asset_id,{tenant_id:job.tenant_id,project_id:job.project_id,brand_id:job.brand_id},{requiredRight:'image.generate.reference',mediaKind:'image',expectedGeneration:pin.generation,expectedSha256:pin.sha256});return {asset_id:r.asset_id,data:r.bytes,mime_type:r.mime_type};}};bound.provider=this.executionPolicy?this.executionPolicy.provider(provider,'generate'):provider;}
   bound.brandBrainRepository={getByProjectAndBrand:async(project,brand)=>project===job.project_id&&brand===job.brand_id?structuredClone(record):null};return bound;
  }
+ // Called by the worker INSIDE the settlement transaction, before the debit is appended: proves the persisted object (write-receipt generation, operation, tenant/project/job) and holds a shared row lock until commit.
+ async fenceVideoSettlement({client,row,outcome}){
+  if(!this.videoService||typeof this.videoService.settleInTransaction!=='function')throw new QuoteError('EXECUTION_RECONCILIATION_REQUIRED',503);
+  const record=await this.videoService.get(row.job_id);
+  if(record.generation_job_id!==row.job_id||record.tenant_id!==row.tenant_id||record.status!=='completed')throw new QuoteError('EXECUTION_RECONCILIATION_REQUIRED',503);
+  await this.videoService.settleInTransaction(client,record,{tenantId:row.tenant_id,jobId:row.job_id,projectId:row.project_id,providerOperationId:outcome?.provider_reference||row.provider_reference||record.provider_job_id});
+ }
  async submit({idempotency_key,profile,request}){
   const job=await this.bound(idempotency_key,request,profile);if(!request.execution_brief)throw new QuoteError('CREATIVE_BRIEF_REQUIRED',422);
   const common={execution_id:job.request_correlation_id,generation_id:job.job_id,user_id:job.actor_correlation.auth_user_id,project_id:job.project_id,brand_id:job.brand_id,campaign_id:request.campaign_id,topic:request.execution_brief,aspect_ratio:profile.aspect_ratio,...(profile.creative_target?.platform?{platform:profile.creative_target.platform}:{})};
