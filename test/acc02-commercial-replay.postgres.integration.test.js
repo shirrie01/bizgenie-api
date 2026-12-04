@@ -174,13 +174,28 @@ d('ACC-02 commercial replay and concurrency on real PostgreSQL', { concurrency: 
     await assert.rejects(mk().beginExecution({ job: jobObject('job_4'), expectedExecutionClass: 'video.normal', operation: () => svc.submit(request, { job: jobObject('job_4') }), resumeIfNotDispatched: composed }), { code: 'GENERATION_RECONCILIATION_REQUIRED' });
     assert.equal((await composed.get({ tenantId: 'tenant_a', jobId: 'job_4' })).state, 'accepted'); assert.deepEqual(await entries('job_4'), ['reservation']);
     const restart = process.env.TEST_DB_RESTART_CMD; if (restart) { await pool.end().catch(() => {}); execSync(restart, { stdio: 'ignore' }); const u2 = new URL(URL_); u2.pathname = `/${db}`; for (let i = 0; i < 60; i++) { try { pool = new Pool({ connectionString: u2.toString(), max: 24 }); pool.on('error', () => {}); await pool.query('select 1'); break; } catch (_e) { await pool?.end().catch(() => {}); await new Promise((r) => setTimeout(r, 500)); } } } else console.log('# NOTE: TEST_DB_RESTART_CMD not set; database restart not exercised');
-    const fresh = await composeDispatchLedger({ env: { BIZGENIE_DISPATCH_LEDGER_ENABLED: 'true' }, pool }); ledger = fresh;
-    const env = { BIZGENIE_RECONCILIATION_ENABLED: 'true', BIZGENIE_RECONCILIATION_MIN_AGE_MS: '300000' };
-    const rec = createProductionReconciliation({ env, ledger: fresh, orchestrator: mk(fresh), jobRepository: new PostgresGenerationJobRepository({ pool }), videoProvider: provider, videoRepository: new PostgresVideoGenerationRepository({ pool }) });
-    const early = await reconcileTenantBatch({ reconciler: rec.reconciler, jobLoader: rec.jobLoader, tenantId: 'tenant_a', acceptedJobIds: ['job_4'] }); assert.equal(early.results[0].code, 'RECONCILE_TOO_EARLY'); assert.deepEqual(await entries('job_4'), ['reservation'], 'a fresh marker is never resolved');
-    rec.reconciler.now = () => new Date(Date.now() + 400000);
-    const other = await reconcileTenantBatch({ reconciler: rec.reconciler, jobLoader: rec.jobLoader, tenantId: 'tenant_b', acceptedJobIds: ['job_4'] }); assert.equal(other.results[0].code, 'JOB_UNAVAILABLE'); assert.deepEqual(await entries('job_4'), ['reservation'], 'wrong tenant cannot resolve');
-    for (let i = 0; i < 3; i++) { const out = await reconcileTenantBatch({ reconciler: rec.reconciler, jobLoader: rec.jobLoader, tenantId: 'tenant_a', acceptedJobIds: ['job_4'] }); assert.equal(out.resolved, 1); }
-    assert.deepEqual(await entries('job_4'), ['debit', 'reservation']); const m = await fresh.get({ tenantId: 'tenant_a', jobId: 'job_4' }); assert.equal(m.state, 'resolved_generated'); assert.match(m.evidence_ref, /^google-vertex-ai-veo:[0-9a-f]{32}$/); assert.equal(stats.submits, 1);
+    const restartDb = async () => { if (!restart) return; await pool.end().catch(() => {}); execSync(restart, { stdio: 'ignore' }); const u3 = new URL(URL_); u3.pathname = `/${db}`; for (let i = 0; i < 60; i++) { try { pool = new Pool({ connectionString: u3.toString(), max: 24 }); pool.on('error', () => {}); await pool.query('select 1'); break; } catch (_e) { await pool?.end().catch(() => {}); await new Promise((r) => setTimeout(r, 500)); } } };
+    const env = { BIZGENIE_RECONCILIATION_ENABLED: 'true', BIZGENIE_RECONCILIATION_MIN_AGE_MS: '300000' }; const clock = { t: Date.now() + 400000 };
+    const fresh = async (orchestrator) => { const l = await composeDispatchLedger({ env: { BIZGENIE_DISPATCH_LEDGER_ENABLED: 'true' }, pool }); ledger = l; const r = createProductionReconciliation({ env, ledger: l, orchestrator: orchestrator || mk(l), jobRepository: new PostgresGenerationJobRepository({ pool }), videoProvider: provider, videoRepository: new PostgresVideoGenerationRepository({ pool }), now: () => new Date(clock.t) }); r.reconciler.now = () => new Date(clock.t); return { l, r }; };
+    const run = (r, tenant = 'tenant_a') => reconcileTenantBatch({ reconciler: r.reconciler, jobLoader: r.jobLoader, tenantId: tenant, acceptedJobIds: ['job_4'] });
+    const state = async () => (await pool.query("select state, evidence_ref from generation_dispatch_markers where job_id='job_4'")).rows[0];
+    let f1 = await fresh(); const early = await (async () => { f1.r.reconciler.now = () => new Date(Date.now()); return run(f1.r); })(); assert.equal(early.results[0].code, 'RECONCILE_TOO_EARLY'); assert.deepEqual(await entries('job_4'), ['reservation'], 'a fresh marker is never resolved');
+    f1.r.reconciler.now = () => new Date(clock.t);
+    assert.equal((await run(f1.r, 'tenant_b')).results[0].code, 'JOB_UNAVAILABLE'); assert.deepEqual(await entries('job_4'), ['reservation'], 'wrong tenant cannot resolve');
+    // provider says completed, but BizGenie has not persisted any output: the customer is NOT debited
+    assert.equal((await run(f1.r)).results[0].code, 'RECONCILE_OUTPUT_NOT_PERSISTED'); assert.deepEqual(await entries('job_4'), ['reservation']);
+    // persist the output through the normal path (repair the record, then poll persists the asset)
+    const svc2 = new VideoGenerationService({ repository: new PostgresVideoGenerationRepository({ pool }), provider, assetStore: {}, referenceAssetLoader: {}, brandBrainRepository: {}, dispatchGuard: { ledger: f1.l } }); svc2.persistCompletedAsset = async () => ({ location: 'gs://b/x.mp4', mime_type: 'video/mp4', duration_seconds: 8, container: 'mp4' });
+    await svc2.recoverAccepted('gen-c3', jobObject('job_4')); assert.equal((await svc2.poll('gen-c3')).status, 'completed');
+    // interruption BEFORE the debit, database restart, advancing clock
+    const real = mk(f1.l); const crashBefore = { settleSuccessfulExecution: async () => { throw new Error('crash before debit'); }, releaseFailedExecution: real.releaseFailedExecution.bind(real) };
+    f1 = await fresh(crashBefore); assert.equal((await run(f1.r)).unresolved, 1); assert.deepEqual(await entries('job_4'), ['reservation']); assert.equal((await state()).state, 'accepted');
+    await restartDb(); clock.t += 61000;
+    // interruption AFTER the debit, before finalisation
+    f1 = await fresh(); const real2 = mk(f1.l); const crashAfter = { settleSuccessfulExecution: async (a) => { await real2.settleSuccessfulExecution(a); throw new Error('crash after debit'); }, releaseFailedExecution: real2.releaseFailedExecution.bind(real2) };
+    f1 = await fresh(crashAfter); assert.equal((await run(f1.r)).unresolved, 1); assert.deepEqual(await entries('job_4'), ['debit', 'reservation']); assert.equal((await state()).state, 'accepted');
+    await restartDb(); clock.t += 61000;
+    for (let i = 0; i < 3; i++) { f1 = await fresh(); assert.equal((await run(f1.r)).resolved, 1); clock.t += 61000; }
+    assert.deepEqual(await entries('job_4'), ['debit', 'reservation'], 'one debit across both interruptions'); const m = await state(); assert.equal(m.state, 'resolved_generated'); assert.match(m.evidence_ref, /^google-vertex-ai-veo:[0-9a-f]{32}$/); assert.equal(stats.submits, 1);
   });
 });

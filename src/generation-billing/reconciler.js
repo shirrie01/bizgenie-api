@@ -52,7 +52,7 @@ class GenerationReconciler {
     const ok = proof && proof.verified === true && proof.tenant_id === job.tenant_id && proof.job_id === job.job_id && Object.prototype.hasOwnProperty.call(OUTCOMES, proof.outcome)
       && typeof proof.evidence_ref === 'string' && EVIDENCE_REF.test(proof.evidence_ref) && !/\.\./.test(proof.evidence_ref);
     if (!ok) throw new ReconciliationError('RECONCILE_EVIDENCE_UNVERIFIED');
-    return { outcome: proof.outcome, evidenceRef: proof.evidence_ref };
+    return { outcome: proof.outcome, evidenceRef: proof.evidence_ref, outputPersisted: proof.output_persisted === true };
   }
   // `job` is the frozen generation job (server-loaded). Any `outcome` argument is only an assertion that must equal the verified one. Throws ReconciliationError unless everything checks out.
   async resolve({ job, outcome = null }) {
@@ -100,6 +100,8 @@ class GenerationReconciler {
     if (this.now().getTime() - Date.parse(marker.updated_at) < this.minAgeMs) throw new ReconciliationError('RECONCILE_TOO_EARLY');
     const proof = await this.verify(job, marker);
     if (proof.outcome !== 'generated') throw new ReconciliationError('RECONCILE_EVIDENCE_UNVERIFIED');
+    // Provider-reported generation is not customer output: the customer is debited only once the durable output exists. Otherwise the reservation stays held (poll persists it, then settles).
+    if (!proof.outputPersisted) throw new ReconciliationError('RECONCILE_OUTPUT_NOT_PERSISTED');
     try { await this.orchestrator.settleSuccessfulExecution({ job }); } catch (error) { throw error instanceof GenerationBillingAuthorityError ? error : new GenerationBillingUnavailableError(); }
     const done = await this.ledger.transition({ ...key, from: ['accepted'], to: 'resolved_generated', evidenceRef: proof.evidenceRef });
     if (!done) { const now = await this.ledger.get(key); if (now && now.state === 'resolved_generated') return { job_id: job.job_id, state: now.state }; throw new ReconciliationError('RECONCILE_CONFLICT'); }

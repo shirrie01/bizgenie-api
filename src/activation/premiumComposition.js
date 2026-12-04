@@ -89,7 +89,7 @@ async function createPremiumComposition({
       const { StrategyStageHandler } = require("../strategy-workflows/stageHandler");
       stageHandler = (workflowStageHandlerFactory || (() => new StrategyStageHandler()))();
     }
-    const text = profiles["text.standard"] ? new ExistingTextGenerationAdapter({ jobs, generator: scriptGenerator, branding, executionPolicy: generationExecutionPolicy, stageHandler }) : null;
+    const text = profiles["text.standard"] ? new ExistingTextGenerationAdapter({ jobs, generator: scriptGenerator, branding, executionPolicy: generationExecutionPolicy, stageHandler, dispatchGuard }) : null;
     let creative = null;
     if (media?.imageEnabled || media?.videoEnabled) {
       const { ImageGenerationService, InMemoryImageGenerationRepository } = require("../image-generation");
