@@ -16,6 +16,7 @@ const {
   VideoGenerationProvider,
 } = require("../src/video-generation");
 const { createApp } = require("../index");
+const { proofFixture } = require("./helpers/video-asset-proof");
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -140,6 +141,7 @@ function fixture({ fail = false } = {}) {
     billingService,
     logger: { error() {} },
   });
+  const proofs = proofFixture();
   const provider = new FixtureVideoProvider({ fail });
   const generationJobRepository = new InMemoryGenerationJobRepository();
   const videoGenerationRepository = new InMemoryVideoGenerationRepository();
@@ -151,22 +153,7 @@ function fixture({ fail = false } = {}) {
     generationJobRepository,
     videoGenerationRepository,
     videoProvider: provider,
-    videoAssetStore: {
-      async save({ lineage, source }) {
-        assert.equal(lineage.tenant_id, "tenant_a");
-        assert.match(lineage.generation_job_id, /^[0-9a-f-]{36}$/);
-        return {
-          asset_id: "33333333-3333-4333-8333-333333333333",
-          location: "gs://bizgenie-staging-media/durable/video.mp4",
-          mime_type: source.mime_type,
-          width: source.width,
-          height: source.height,
-          duration_seconds: source.duration_seconds,
-          container: "mp4",
-          byte_size: 1024,
-        };
-      },
-    },
+    videoAssetStore: proofs.store, mediaAssetRepository: proofs.mediaAssets, mediaPreviewStorage: proofs.storage,
     videoReferenceAssetLoader: { async load() { throw new Error("not used"); } },
     logger: { info() {}, warn() {}, error() {} },
   });
@@ -221,6 +208,7 @@ async function durableRestartFixture({ fail = false, processingPolls = 0 } = {})
 
   const videoGenerationRepository = new InMemoryVideoGenerationRepository();
   const generationJobRepository = new InMemoryGenerationJobRepository();
+  const proofs = proofFixture();
   const provider = new FixtureVideoProvider({ fail, processingPolls });
   let assetSaves = 0;
   function freshApp() {
@@ -236,21 +224,7 @@ async function durableRestartFixture({ fail = false, processingPolls = 0 } = {})
       generationJobRepository,
       videoGenerationRepository,
       videoProvider: provider,
-      videoAssetStore: {
-        async save({ source }) {
-          assetSaves += 1;
-          return {
-            asset_id: "44444444-4444-4444-8444-444444444444",
-            location: "gs://bizgenie-staging-media/reconstructed/video.mp4",
-            mime_type: source.mime_type,
-            width: source.width,
-            height: source.height,
-            duration_seconds: source.duration_seconds,
-            container: "mp4",
-            byte_size: 2048,
-          };
-        },
-      },
+      videoAssetStore: { async save(a) { assetSaves += 1; return proofs.store.save(a); } }, mediaAssetRepository: proofs.mediaAssets, mediaPreviewStorage: proofs.storage,
       videoReferenceAssetLoader: { async load() { throw new Error("not used"); } },
       logger: { info() {}, warn() {}, error() {} },
     });
@@ -299,7 +273,7 @@ describe("customer Video Auth -> immutable job -> Billing -> async settlement", 
     assert.equal(completed.body.status, "completed");
     assert.equal(f.effects.debit, 1);
     assert.equal(f.effects.release, 0);
-    assert.equal(completed.body.video.asset.asset_id, "33333333-3333-4333-8333-333333333333");
+    assert.match(completed.body.video.asset.asset_id, /^[0-9a-f-]{36}$/);
 
     const repeated = await customer(
       request(f.app).post("/customer/generate-video/generation_video_001/poll")

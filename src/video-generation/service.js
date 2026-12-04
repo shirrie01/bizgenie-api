@@ -2,16 +2,19 @@ const { resolveBrandBrainContext } = require("../brand-brain");
 const { VideoAssetPersistenceError, VideoOutputInvalidError, VideoContextUnavailableError, VideoGenerationConflictError, VideoGenerationError, VideoGenerationInternalError, VideoGenerationNotFoundError, VideoProviderOperationFailedError, VideoProviderUnavailableError, VideoReferenceAssetUnavailableError } = require("./errors");
 const { compileVideoPrompt } = require("./promptCompiler");
 const { normalizePoll, normalizeSubmission } = require("./provider");
+const { VideoAssetUnavailableError } = require("./assetProof");
 const { NormalizedVideoAssetSchema, ResolvedVideoInputImageSchema, VideoGenerationRequestSchema } = require("./schema");
 const { guardedDispatch } = require("../generation-billing/dispatch");
 const { GenerationReconciliationRequiredError } = require("../generation-billing/errors");
 const VIDEO_REFERENCE_RIGHT = "video.generate.reference";
 class VideoGenerationService {
-  constructor({ repository, provider, assetStore, referenceAssetLoader, brandBrainRepository, dispatchGuard = null, now = () => new Date() }) {
+  constructor({ repository, provider, assetStore, referenceAssetLoader, brandBrainRepository, dispatchGuard = null, assetProof = null, now = () => new Date() }) {
     if (!repository || !provider || !assetStore || !referenceAssetLoader || !brandBrainRepository) throw new Error("Video generation requires repository, provider, asset store, reference asset loader, and Brand Brain repository dependencies");
-    this.repository=repository; this.provider=provider; this.assetStore=assetStore; this.referenceAssetLoader=referenceAssetLoader; this.brandBrainRepository=brandBrainRepository; this.dispatchGuard=dispatchGuard; this.now=now;
+    this.repository=repository; this.provider=provider; this.assetStore=assetStore; this.referenceAssetLoader=referenceAssetLoader; this.brandBrainRepository=brandBrainRepository; this.dispatchGuard=dispatchGuard; this.assetProof=assetProof; this.now=now;
   }
   timestamp(){ return this.now().toISOString(); }
+  // Every customer debit for video passes through here first. No proof dependency configured => refuse (fail closed), never debit on a bare pointer.
+  async verifyCompletedAsset(record,binding){ if(typeof this.assetProof!=="function") throw new VideoAssetUnavailableError("PROOF_NOT_CONFIGURED"); return this.assetProof(record,binding); }
   async get(generationId){ const record=await this.repository.getByGenerationId(generationId); if(!record) throw new VideoGenerationNotFoundError(generationId); return record; }
   async markFailed(generationId,code){ const record=await this.repository.getByGenerationId(generationId); if(!record||["completed","failed"].includes(record.status)) return record; const completedAt=this.timestamp(); try{return await this.repository.update(generationId,{status:"failed",error_code:code,updated_at:completedAt,completed_at:completedAt});}catch(_error){return null;} }
   async resolveContext(request){ try{return await resolveBrandBrainContext({repository:this.brandBrainRepository,projectId:request.project_id,brandId:request.brand_id,generationContext:{platform:request.platform,mediaType:"video"}});}catch(_error){throw new VideoContextUnavailableError();} }

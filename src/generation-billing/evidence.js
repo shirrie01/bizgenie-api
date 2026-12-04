@@ -59,7 +59,7 @@ function createEvidenceVerifier({ adapters, resolveProviderKey, now = () => new 
 
 // Veo adapter: reads the provider's own operation status for THE operation recorded in the accepted marker. Only a completed operation is "generated".
 // Running, failed, errored or unreachable -> unknown (the existing poll path, not this reconciler, settles ordinary completions and failures).
-function createVeoEvidenceAdapter({ provider, loadRecord, now = () => new Date() } = {}) {
+function createVeoEvidenceAdapter({ provider, loadRecord, verifyAsset = null, now = () => new Date() } = {}) {
   if (!provider || typeof provider.poll !== 'function') throw new TypeError('EVIDENCE_VEO_PROVIDER_REQUIRED');
   if (typeof loadRecord !== 'function') throw new TypeError('EVIDENCE_VEO_RECORD_LOADER_REQUIRED');
   const { normalizePoll } = require('../video-generation/provider');
@@ -71,7 +71,8 @@ function createVeoEvidenceAdapter({ provider, loadRecord, now = () => new Date()
     if (polled.provider_job_id !== marker.result_ref) throw new EvidenceError('EVIDENCE_OPERATION_MISMATCH');
     return { provider: polled.provider, provider_operation_id: polled.provider_job_id, outcome: polled.status === 'completed' ? 'generated' : 'unknown', observed_at: now().toISOString(), provenance: 'veo.fetch_predict_operation',
       // The provider reporting a finished operation is NOT proof that BizGenie persisted the output. Only a completed durable record with an asset, bound to this operation, counts.
-      output_persisted: record.status === 'completed' && !!record.asset && record.provider_job_id === marker.result_ref };
+      // Authoritative: the same proof the customer settlement path uses (lineage to THIS operation, row, storage object, tenant/project access). No verifier configured => never persisted.
+      output_persisted: await (async () => { if (record.status !== 'completed' || record.provider_job_id !== marker.result_ref || typeof verifyAsset !== 'function') return false; try { await verifyAsset(record, { tenantId, jobId, projectId: record.project_id, providerOperationId: marker.result_ref }); return true; } catch (_e) { return false; } })() };
   };
 }
 

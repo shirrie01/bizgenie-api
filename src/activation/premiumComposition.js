@@ -96,7 +96,7 @@ async function createPremiumComposition({
       const { VideoGenerationService } = require("../video-generation");
       // The same services createApp builds, over the same repositories, so a job executed by the worker and one inspected through a route agree.
       const imageService = media.imageEnabled ? new ImageGenerationService({ repository: new InMemoryImageGenerationRepository(), provider: media.imageProvider, brandBrainRepository, dispatchGuard }) : null;
-      const videoService = media.videoEnabled ? new VideoGenerationService({ repository: videoGenerationRepository, provider: media.videoProvider, assetStore: media.videoAssetStore, referenceAssetLoader: media.videoReferenceAssetLoader, brandBrainRepository, dispatchGuard, now }) : null;
+      const videoService = media.videoEnabled ? new VideoGenerationService({ repository: videoGenerationRepository, provider: media.videoProvider, assetStore: media.videoAssetStore, referenceAssetLoader: media.videoReferenceAssetLoader, brandBrainRepository, dispatchGuard, assetProof: (media.mediaAssetRepository && media.mediaPreviewStorage ? require("../video-generation/assetProof").createVideoAssetProof({ mediaAssets: media.mediaAssetRepository, storage: media.mediaPreviewStorage }) : null), now }) : null;
       need(!media.videoEnabled || videoGenerationRepository, "VIDEO_GENERATION_ENABLED needs the video generation repository");
       creative = new ExistingCreativeServicesAdapter({ jobs, mediaAssets: media.mediaAssetRepository, imageService, videoService, executionPolicy: generationExecutionPolicy });
     }

@@ -5,6 +5,7 @@
 const test = require('node:test'); const assert = require('node:assert/strict');
 const { BillingService, InMemoryBillingRepository } = require('../src/billing');
 const { GenerationBillingOrchestrator, GenerationReconciliationRequiredError, InMemoryDispatchLedger, GenerationReconciler, guardedDispatch, sameDurableLedger } = require('../src/generation-billing');
+const { proofFixture } = require('./helpers/video-asset-proof');
 const { createEvidenceVerifier, createVeoEvidenceAdapter, reconcileTenantBatch, composeReconciliation, PROVIDER_CAPABILITIES } = require('../src/generation-billing/evidence');
 const { VideoProviderTimeoutError } = require('../src/video-generation/errors');
 const { VideoGenerationService } = require('../src/video-generation/service');
@@ -36,10 +37,12 @@ async function acceptedHeld(ref = OPN) { // provider accepted (marker has the op
   await f.worker().beginExecution({ job: job(), expectedExecutionClass: 'video.normal', resumeIfNotDispatched: f.ledger, operation: async () => { await guardedDispatch({ guard: { ledger: f.ledger }, job: job(), generationId: 'gen-v1', call: async () => ({ provider_job_id: ref }) }); throw new GenerationReconciliationRequiredError({ jobId: JOB_ID, generationId: 'gen-v1' }); } }).catch(() => {});
   f.clock.t += 61000; return f;
 }
-const rec = { tenant_id: 'tenant_a', generation_job_id: JOB_ID, generation_id: 'gen-v1', quality: 'normal', aspect_ratio: '16:9', duration_seconds: 8, transaction_correlation_id: 'c', status: 'completed', asset: { location: 'gs://b/x.mp4' }, provider_job_id: OPN };
+const px = proofFixture();
+const rec = { tenant_id: 'tenant_a', project_id: 'project_a', generation_job_id: JOB_ID, generation_id: 'gen-v1', quality: 'normal', aspect_ratio: '16:9', duration_seconds: 8, transaction_correlation_id: 'c', status: 'completed', asset: null, provider_job_id: OPN };
+rec.asset = px.seedNow(rec);
 const unpersisted = { ...rec, status: 'processing', asset: undefined };
 const poller = (status, o = {}) => ({ calls: 0, async poll(r) { this.calls++; return { status, provider: 'google-vertex-ai', provider_job_id: o.id || r.provider_job_id, provider_model: 'm', ...(status === 'completed' ? { asset_source: { location: 'gs://b/x.mp4', mime_type: 'video/mp4', duration_seconds: 8, container: 'mp4' } } : {}), ...(status === 'failed' ? { error_code: 'VIDEO_PROVIDER_FAILED' } : {}) }; } });
-const verifierFor2 = (provider, o = {}) => createEvidenceVerifier({ adapters: { 'google-vertex-ai-veo': createVeoEvidenceAdapter({ provider, loadRecord: async () => o.record || rec, now: () => o.now || new Date(Date.parse(NOW) + 61000) }) }, resolveProviderKey: async () => o.key || 'google-vertex-ai-veo', now: () => o.now || new Date(Date.parse(NOW) + 61000), audit: o.audit });
+const verifierFor2 = (provider, o = {}) => createEvidenceVerifier({ adapters: { 'google-vertex-ai-veo': createVeoEvidenceAdapter({ verifyAsset: px.verify, provider, loadRecord: async () => o.record || rec, now: () => o.now || new Date(Date.parse(NOW) + 61000) }) }, resolveProviderKey: async () => o.key || 'google-vertex-ai-veo', now: () => o.now || new Date(Date.parse(NOW) + 61000), audit: o.audit });
 const marker = (f) => f.ledger.get({ tenantId: 'tenant_a', jobId: JOB_ID });
 
 test('C3 capability matrix is honest: only Veo can prove anything, and never "not generated"', () => {
@@ -101,7 +104,7 @@ const sleepClock = (f) => { const c = { t: f.clock.t }; return { c, now: () => n
 test('C3 stable proof identity: interruption BEFORE and AFTER the debit, advancing clock, fresh verifier/adapter/orchestrator each retry, one debit, same write-once evidence_ref', async () => {
   for (const crashAfterDebit of [false, true]) {
     const f = await acceptedHeld(); const t = { v: f.clock.t }; const clock = () => new Date(t.v); const p = poller('completed'); const refs = new Set();
-    const build = (orchestrator, ledger = f.ledger) => new GenerationReconciler({ ledger, orchestrator, minAgeMs: 60000, evidenceVerifier: createEvidenceVerifier({ adapters: { 'google-vertex-ai-veo': createVeoEvidenceAdapter({ provider: p, loadRecord: async () => rec, now: clock }) }, resolveProviderKey: async () => 'google-vertex-ai-veo', now: clock, audit: (e) => e.evidence_ref && refs.add(e.evidence_ref) }), now: clock });
+    const build = (orchestrator, ledger = f.ledger) => new GenerationReconciler({ ledger, orchestrator, minAgeMs: 60000, evidenceVerifier: createEvidenceVerifier({ adapters: { 'google-vertex-ai-veo': createVeoEvidenceAdapter({ verifyAsset: px.verify, provider: p, loadRecord: async () => rec, now: clock }) }, resolveProviderKey: async () => 'google-vertex-ai-veo', now: clock, audit: (e) => e.evidence_ref && refs.add(e.evidence_ref) }), now: clock });
     const real = f.worker(); const interrupted = { settleSuccessfulExecution: async (a) => { if (crashAfterDebit) { await real.settleSuccessfulExecution(a); } throw new Error('crash'); }, releaseFailedExecution: real.releaseFailedExecution.bind(real) };
     await assert.rejects(build(interrupted).resolveAccepted({ job: job() })); assert.equal((await marker(f)).state, 'accepted'); assert.deepEqual(f.types(), crashAfterDebit ? ['debit', 'reservation'] : ['reservation']);
     t.v += 61000; // fresh observation time, new process objects

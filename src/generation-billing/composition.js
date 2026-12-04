@@ -19,12 +19,12 @@ async function composeDispatchLedger({ env = process.env, pool } = {}) {
 
 // The provider that served a job is derived server-side from the stored job's execution class, never from a request.
 const PROVIDER_BY_CLASS = Object.freeze({ video: 'google-vertex-ai-veo', image: 'openai-image', text: 'google-vertex-text' });
-function createProductionReconciliation({ env = process.env, ledger, orchestrator, jobRepository, videoProvider, videoRepository, audit = () => {}, now } = {}) {
+function createProductionReconciliation({ env = process.env, ledger, orchestrator, jobRepository, videoProvider, videoRepository, verifyVideoAsset = null, audit = () => {}, now } = {}) {
   if (!flag(env, 'BIZGENIE_RECONCILIATION_ENABLED')) return null;
   if (!ledger) throw new Error('RECONCILIATION_REQUIRES_DISPATCH_LEDGER');
   if (!jobRepository || typeof jobRepository.getById !== 'function' || !videoProvider || !videoRepository || typeof videoRepository.getByGenerationId !== 'function') throw new Error('RECONCILIATION_COMPOSITION_INCOMPLETE');
   const resolveProviderKey = async ({ tenantId, jobId }) => { const job = await jobRepository.getById(jobId); if (!job || job.tenant_id !== tenantId) throw new Error('JOB_UNAVAILABLE'); const k = PROVIDER_BY_CLASS[String(job.execution_class).split('.')[0]]; if (!k) throw new Error('PROVIDER_UNRESOLVED'); return k; };
-  const adapters = { 'google-vertex-ai-veo': createVeoEvidenceAdapter({ provider: videoProvider, loadRecord: ({ generationId }) => videoRepository.getByGenerationId(generationId), ...(now ? { now } : {}) }) };
+  const adapters = { 'google-vertex-ai-veo': createVeoEvidenceAdapter({ provider: videoProvider, loadRecord: ({ generationId }) => videoRepository.getByGenerationId(generationId), verifyAsset: verifyVideoAsset, ...(now ? { now } : {}) }) };
   const evidenceVerifier = createEvidenceVerifier({ adapters, resolveProviderKey, audit, ...(now ? { now } : {}) });
   const reconciler = composeReconciliation({ env, ledger, orchestrator, evidenceVerifier, GenerationReconciler });
   const jobLoader = async ({ tenantId, jobId }) => { const job = await jobRepository.getById(jobId); return job && job.tenant_id === tenantId ? job : null; };

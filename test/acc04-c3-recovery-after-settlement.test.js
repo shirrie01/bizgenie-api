@@ -70,7 +70,7 @@ test('a stranded resolving_* claim is finished by a fresh observation under a st
 });
 test('premium quoted-worker coverage fails closed: composition refuses a quoted text/image/video service that lacks the shared dispatch guard', () => {
   const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'src', 'activation', 'premiumComposition.js'), 'utf8');
-  assert.match(src, /DISPATCH_GUARD_MISSING_ON_QUOTED_/); assert.match(src, /new ExistingTextGenerationAdapter\(\{[^}]*dispatchGuard \}\)/); assert.match(src, /new ImageGenerationService\(\{[^}]*dispatchGuard \}\)/); assert.match(src, /new VideoGenerationService\(\{[^}]*dispatchGuard, now \}\)/);
+  assert.match(src, /DISPATCH_GUARD_MISSING_ON_QUOTED_/); assert.match(src, /new ExistingTextGenerationAdapter\(\{[^}]*dispatchGuard \}\)/); assert.match(src, /new ImageGenerationService\(\{[^}]*dispatchGuard \}\)/); assert.match(src, /new VideoGenerationService\(\{[^}]*dispatchGuard, assetProof: [^\n]*now \}\)/);
   const { ExistingCreativeServicesAdapter } = require('../src/generation-quotes/creativeAdapter'); const guard = { ledger: new InMemoryDispatchLedger() };
   const vs = Object.assign(Object.create({ dispatchGuard: guard }), { provider: { submit() {}, poll() {} } }); const ad = new ExistingCreativeServicesAdapter({ jobs: {}, mediaAssets: {}, videoService: vs, imageService: null });
   assert.equal(ad.videoService.dispatchGuard, guard, 'the per-job view of the quoted video service inherits the shared guard');
