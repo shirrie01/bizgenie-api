@@ -124,18 +124,59 @@ CREATE TRIGGER early_access_stage_guard BEFORE UPDATE ON public.early_access_inv
 
 ALTER TABLE public.early_access_invitation_stages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.early_access_invitations ENABLE ROW LEVEL SECURITY;
+-- Audit evidence for retention and verified subject deletion. Holds NO personal data (lead ids are random uuids with no foreign key, so a deleted lead leaves only its id).
+CREATE TABLE public.early_access_deletion_requests (
+  id uuid PRIMARY KEY,
+  lead_id uuid NOT NULL,
+  verified_by text NOT NULL CHECK (length(verified_by) BETWEEN 1 AND 120),
+  verification_ref text NOT NULL CHECK (length(verification_ref) BETWEEN 1 AND 200),
+  requested_at timestamptz NOT NULL,
+  executed_at timestamptz,
+  receipts_deleted integer,
+  invitations_deleted integer,
+  CHECK ((executed_at IS NULL) = (receipts_deleted IS NULL) AND (executed_at IS NULL) = (invitations_deleted IS NULL))
+);
+CREATE TABLE public.early_access_retention_runs (
+  id uuid PRIMARY KEY,
+  run_at timestamptz NOT NULL,
+  deleted_leads integer NOT NULL CHECK (deleted_leads >= 0),
+  deleted_rate_buckets integer NOT NULL CHECK (deleted_rate_buckets >= 0)
+);
 REVOKE ALL ON public.early_access_leads, public.early_access_receipts, public.early_access_rate_buckets,
-  public.early_access_invitation_stages, public.early_access_invitations FROM PUBLIC;
+  public.early_access_invitation_stages, public.early_access_invitations,
+  public.early_access_deletion_requests, public.early_access_retention_runs FROM PUBLIC;
 DO $revoke$
 DECLARE r text;
 BEGIN
   FOREACH r IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
-      EXECUTE format('REVOKE ALL ON public.early_access_leads, public.early_access_receipts, public.early_access_rate_buckets, public.early_access_invitation_stages, public.early_access_invitations FROM %I', r);
+      EXECUTE format('REVOKE ALL ON public.early_access_leads, public.early_access_receipts, public.early_access_rate_buckets, public.early_access_invitation_stages, public.early_access_invitations, public.early_access_deletion_requests, public.early_access_retention_runs FROM %I', r);
     END IF;
   END LOOP;
 END $revoke$;
 REVOKE ALL ON FUNCTION public.early_access_invitation_guard(), public.early_access_stage_guard() FROM PUBLIC;
+
+ALTER TABLE public.early_access_leads FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.early_access_receipts FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.early_access_rate_buckets FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.early_access_invitation_stages FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.early_access_invitations FORCE ROW LEVEL SECURITY;
+
+
+CREATE FUNCTION public.early_access_deletion_request_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $guard$
+BEGIN
+  IF NEW.lead_id <> OLD.lead_id OR NEW.verified_by <> OLD.verified_by OR NEW.verification_ref <> OLD.verification_ref OR NEW.requested_at <> OLD.requested_at OR OLD.executed_at IS NOT NULL THEN
+    RAISE EXCEPTION 'early-access deletion request evidence is immutable once recorded';
+  END IF;
+  RETURN NEW;
+END $guard$;
+CREATE TRIGGER early_access_deletion_request_guard BEFORE UPDATE ON public.early_access_deletion_requests
+  FOR EACH ROW EXECUTE FUNCTION public.early_access_deletion_request_guard();
+ALTER TABLE public.early_access_deletion_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.early_access_deletion_requests FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.early_access_retention_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.early_access_retention_runs FORCE ROW LEVEL SECURITY;
 
 -- Least privilege. The public route can only capture; the operator role handles retention, deletion and staged invitations.
 GRANT USAGE ON SCHEMA public TO bizgenie_early_access_runtime, bizgenie_early_access_ops;
@@ -157,6 +198,10 @@ CREATE POLICY early_access_ops_receipts ON public.early_access_receipts TO bizge
 CREATE POLICY early_access_ops_rate ON public.early_access_rate_buckets TO bizgenie_early_access_ops USING (true) WITH CHECK (true);
 CREATE POLICY early_access_ops_stages ON public.early_access_invitation_stages TO bizgenie_early_access_ops USING (true) WITH CHECK (true);
 CREATE POLICY early_access_ops_invitations ON public.early_access_invitations TO bizgenie_early_access_ops USING (true) WITH CHECK (true);
+GRANT SELECT, INSERT, UPDATE (executed_at, receipts_deleted, invitations_deleted) ON public.early_access_deletion_requests TO bizgenie_early_access_ops;
+GRANT SELECT, INSERT ON public.early_access_retention_runs TO bizgenie_early_access_ops;
+CREATE POLICY early_access_ops_deletions ON public.early_access_deletion_requests TO bizgenie_early_access_ops USING (true) WITH CHECK (true);
+CREATE POLICY early_access_ops_retention_runs ON public.early_access_retention_runs TO bizgenie_early_access_ops USING (true) WITH CHECK (true);
 -- No role membership is granted: an operator must separately approve a dedicated login's SET ROLE.
 
 COMMIT;

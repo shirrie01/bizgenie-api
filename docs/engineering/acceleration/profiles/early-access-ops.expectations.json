@@ -1,0 +1,10 @@
+{
+  "control_profile": "bizgenie-early-access-ops-draft-v1",
+  "appendOnlyTables": ["early_access_receipts"],
+  "mutableTables": ["early_access_leads", "early_access_rate_buckets", "early_access_invitation_stages", "early_access_invitations"],
+  "requiredObjects": ["early_access_leads", "early_access_receipts", "early_access_rate_buckets", "early_access_invitation_stages", "early_access_invitations"],
+  "allowUnscopedPolicyTables": ["early_access_leads", "early_access_receipts", "early_access_rate_buckets", "early_access_invitation_stages", "early_access_invitations"],
+  "forbidMemberships": ["bizgenie_early_access_runtime"],
+  "historyTable": "supabase_migrations.schema_migrations",
+  "requiredMigrationVersions": ["20261211090000"]
+}
