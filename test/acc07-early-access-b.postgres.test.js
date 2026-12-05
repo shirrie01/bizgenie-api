@@ -102,20 +102,39 @@ test("roles, grants, RLS, retention, subject deletion and capped staged invitati
   assert.deepEqual([sum.total, sum.unexpired, sum.founding_customer, sum.early_access, sum.target, sum.remaining_to_target], [24, 24, 1, 23, 350, 326]);
   assert.deepEqual(Object.keys(sum).sort(), ["early_access", "founding_customer", "marketing_consented", "remaining_to_target", "target", "total", "unexpired"]);
   // subject deletion (dry-run default) cascades receipts and invitations
-  assert.deepEqual(await ops.deleteSubject(opsPool, { workEmail: "P3@example.test" }), { dry_run: true, matches: 1 });
-  assert.equal((await pool.query("select count(*)::int n from public.early_access_leads where work_email='p3@example.test'")).rows[0].n, 1);
-  assert.deepEqual(await ops.deleteSubject(opsPool, { workEmail: "P3@example.test", execute: true }), { dry_run: false, deleted: 1 });
+  // proposed ordering: founding customers first, then earliest received; the winning set is exactly the top 10
+  const sel = (await pool.query("select l.work_email from public.early_access_invitations i join public.early_access_leads l on l.id=i.lead_id where i.stage=1")).rows.map((r) => r.work_email).sort();
+  assert.deepEqual(sel, ["p1@example.test", "p2@example.test", "p23@example.test", "p3@example.test", "p4@example.test", "p5@example.test", "p6@example.test", "p7@example.test", "p8@example.test", "p9@example.test"].sort());
+  // verified subject deletion: evidence first, then execute; ledger holds no personal data
+  await assert.rejects(ops.requestDeletion(opsPool, { workEmail: "p3@example.test", verifiedBy: "op-1", verificationRef: "ticket for p3@example.test" }), /not personal data/);
+  await assert.rejects(ops.requestDeletion(opsPool, { workEmail: "p3@example.test", verifiedBy: "", verificationRef: "T-1" }), /operator label/);
+  assert.deepEqual(await ops.requestDeletion(opsPool, { workEmail: "nobody@example.test", verifiedBy: "op-1", verificationRef: "T-0" }), { requested: false, matches: 0 });
+  const rq = await ops.requestDeletion(opsPool, { workEmail: "P3@example.test", verifiedBy: "op-1", verificationRef: "T-3", now });
+  assert.equal(rq.requested, true);
+  await assert.rejects(opsPool.query("update public.early_access_deletion_requests set verification_ref = 'tampered' where id = $1", [rq.request_id]), /immutable|permission denied/);
+  assert.equal((await pool.query("select count(*)::int n from public.early_access_leads where work_email='p3@example.test'")).rows[0].n, 1, "request alone deletes nothing");
+  assert.deepEqual(await ops.executeDeletion(opsPool, { requestId: rq.request_id }), { dry_run: true, receipts: 1, invitations: 1 });
+  assert.deepEqual(await ops.executeDeletion(opsPool, { requestId: rq.request_id, execute: true, now }), { dry_run: false, deleted: true, receipts_deleted: 1, invitations_deleted: 1 });
+  assert.deepEqual(await ops.executeDeletion(opsPool, { requestId: rq.request_id, execute: true }), { dry_run: false, already_executed: true });
   assert.equal((await pool.query("select count(*)::int n from public.early_access_receipts where submission_id='s-3'")).rows[0].n, 0);
-  assert.equal((await pool.query("select count(*)::int n from public.early_access_invitations i where not exists (select 1 from public.early_access_leads l where l.id=i.lead_id)")).rows[0].n, 0);
+  const ledger = (await pool.query("select * from public.early_access_deletion_requests")).rows[0];
+  assert.equal(JSON.stringify(ledger).includes("p3@example"), false, "no personal data in the ledger");
+  assert.equal(ledger.receipts_deleted, 1);
+  await assert.rejects(opsPool.query("delete from public.early_access_deletion_requests"), /permission denied/);
+  await assert.rejects(runtimePool.query("select * from public.early_access_deletion_requests"), /permission denied/);
 
   // retention: dry-run counts, execute deletes only expired, receipts cascade
   const later = new Date(now.getTime() + 31 * 86400000);
   const dry = await ops.purgeExpired(opsPool, { now: later });
   assert.equal(dry.dry_run, true); assert.equal(dry.expired_leads, 23);
+  assert.equal((await ops.retentionHealth(opsPool, { now: new Date(later.getTime() + 3 * 86400000) })).status, "OVERDUE");
+  assert.equal((await ops.retentionHealth(opsPool, { now: later })).status, "NO_RECENT_RUN");
   assert.equal((await pool.query("select count(*)::int n from public.early_access_leads")).rows[0].n, 23);
   assert.deepEqual(await ops.purgeExpired(opsPool, { now }), { dry_run: true, expired_leads: 0, expired_rate_buckets: 0 });
   const real = await ops.purgeExpired(opsPool, { now: later, execute: true });
   assert.equal(real.deleted_leads, 23);
+  assert.equal((await pool.query("select count(*)::int n from public.early_access_retention_runs")).rows[0].n, 1);
+  assert.equal((await ops.retentionHealth(opsPool, { now: later })).status, "OK");
   assert.equal((await pool.query("select count(*)::int n from public.early_access_receipts")).rows[0].n, 0);
   assert.equal((await pool.query("select count(*)::int n from public.early_access_invitations")).rows[0].n, 0);
 });

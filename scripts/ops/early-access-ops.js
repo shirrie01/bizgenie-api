@@ -15,10 +15,12 @@ const val = (n) => { const i = rest.indexOf(`--${n}`); return i >= 0 ? rest[i + 
     let out;
     if (cmd === "purge") out = await ops.purgeExpired(pool, { execute: flag("execute") });
     else if (cmd === "summary") out = await ops.signupSummary(pool);
-    else if (cmd === "delete-subject") out = await ops.deleteSubject(pool, { workEmail: val("email"), execute: flag("execute") });
+    else if (cmd === "retention-health") { out = await ops.retentionHealth(pool, { maxLagHours: Number(val("max-lag-hours") || 48) }); if (out.status !== "OK") process.exitCode = 5; }
+    else if (cmd === "request-deletion") out = await ops.requestDeletion(pool, { workEmail: val("email"), verifiedBy: val("verified-by"), verificationRef: val("verification-ref") });
+    else if (cmd === "execute-deletion") out = await ops.executeDeletion(pool, { requestId: val("request-id"), execute: flag("execute") });
     else if (cmd === "propose-invitations") out = await ops.proposeInvitations(pool, { stage: Number(val("stage")), count: Number(val("count")) });
     else if (cmd === "approve-stage") out = await ops.recordStageApproval(pool, { stage: Number(val("stage")), approvalRef: val("approval-ref") });
-    else { console.error("usage: summary|purge|delete-subject --email E|propose-invitations --stage N --count N|approve-stage --stage N --approval-ref URL [--execute]"); process.exit(64); }
+    else { console.error("usage: summary|retention-health|purge|request-deletion --email E --verified-by L --verification-ref R|execute-deletion --request-id ID|propose-invitations --stage N --count N|approve-stage --stage N --approval-ref URL [--execute]"); process.exit(64); }
     console.log(JSON.stringify({ ok: true, ...out }));
   } catch (e) { console.error(JSON.stringify({ ok: false, error: e.message })); process.exitCode = 1; } finally { await pool.end(); }
 })();
