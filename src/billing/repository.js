@@ -618,6 +618,15 @@ class InMemoryBillingRepository extends BillingRepository {
     ) {
       throw new StripeBillingResourceUnavailableError();
     }
+    if (!this.accountsByTenant.has(tenantId)) {
+      // BG-ACC08: mirrors the PostgreSQL repository: identity row only, zero balance; never replaces an existing account.
+      const account = CreditAccountSchema.parse({
+        account_id: `account_${createHash("sha256").update(`stripe-credit-account|${tenantId}`).digest("hex").slice(0, 32)}`,
+        tenant_id: tenantId, status: "active", created_at: this.now().toISOString(),
+      });
+      this.accountsByTenant.set(tenantId, copy(account));
+      this.accountsById.set(account.account_id, copy(account));
+    }
 
     const existingMapping = this.stripeSubscriptions.get(subscriptionId);
     const existingEntitlement = existingMapping

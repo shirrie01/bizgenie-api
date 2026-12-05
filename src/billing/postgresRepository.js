@@ -1,4 +1,4 @@
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const {
   BillingConfigurationError,
   BillingError,
@@ -184,6 +184,10 @@ function mapStripeSubscription(row) {
 
 function knownError(error) {
   return error instanceof BillingError || error instanceof StripeBillingError;
+}
+
+function stripeCreditAccountId(tenantId) {
+  return `account_${createHash("sha256").update(`stripe-credit-account|${tenantId}`).digest("hex").slice(0, 32)}`;
 }
 
 function databaseError(error) {
@@ -971,6 +975,14 @@ class PostgresBillingRepository extends BillingRepository {
       ) {
         throw new StripeBillingResourceUnavailableError();
       }
+      // BG-ACC08: a verified, mapped Stripe customer gets exactly one zero-balance credit account (identity row only). Credits still require a paid
+      // invoice and the monthly-grant ledger entry; an existing account (for example the paid-beta one) is never replaced.
+      await client.query(
+        `INSERT INTO public.credit_accounts (account_id, tenant_id, status)
+         VALUES ($1, $2, 'active')
+         ON CONFLICT (tenant_id) DO NOTHING`,
+        [stripeCreditAccountId(tenantId), tenantId]
+      );
 
       const mappingResult = await client.query(
         `SELECT * FROM public.stripe_subscription_mappings
