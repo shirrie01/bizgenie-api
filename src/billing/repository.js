@@ -618,16 +618,6 @@ class InMemoryBillingRepository extends BillingRepository {
     ) {
       throw new StripeBillingResourceUnavailableError();
     }
-    if (!this.accountsByTenant.has(tenantId)) {
-      // BG-ACC08: mirrors the PostgreSQL repository: identity row only, zero balance; never replaces an existing account.
-      const account = CreditAccountSchema.parse({
-        account_id: `account_${createHash("sha256").update(`stripe-credit-account|${tenantId}`).digest("hex").slice(0, 32)}`,
-        tenant_id: tenantId, status: "active", created_at: this.now().toISOString(),
-      });
-      this.accountsByTenant.set(tenantId, copy(account));
-      this.accountsById.set(account.account_id, copy(account));
-    }
-
     const existingMapping = this.stripeSubscriptions.get(subscriptionId);
     const existingEntitlement = existingMapping
       ? this.entitlements.find(
@@ -717,6 +707,17 @@ class InMemoryBillingRepository extends BillingRepository {
       nextEntitlement.plan_code !== input.plan_code
     ) {
       throw new StripeBillingConflictError("A Stripe event cannot change a historical commercial policy version");
+    }
+
+    // BG-ACC08: every validation above has passed, so nothing has been mutated yet. The zero-balance account (identity row only; never replaces an
+    // existing account) is parsed first and committed together with the entitlement and mapping, so a rejected conflict leaves no partial state.
+    const newAccount = this.accountsByTenant.has(tenantId) ? null : CreditAccountSchema.parse({
+      account_id: `account_${createHash("sha256").update(`stripe-credit-account|${tenantId}`).digest("hex").slice(0, 32)}`,
+      tenant_id: tenantId, status: "active", created_at: this.now().toISOString(),
+    });
+    if (newAccount) {
+      this.accountsByTenant.set(tenantId, copy(newAccount));
+      this.accountsById.set(newAccount.account_id, copy(newAccount));
     }
 
     if (entitlement) {
