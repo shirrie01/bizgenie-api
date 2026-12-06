@@ -1,4 +1,16 @@
 const {AsyncLocalStorage}=require('node:async_hooks');const {extractBearerToken}=require('../authentication');const {QuoteError}=require('./service');
+// The legacy generation routes Express mounts in index.js (admin: requireAdmin; customer: customer token). ':x' is one non-empty path segment, as in Express.
+const LEGACY_ROUTES=(()=>{const out=[];for(const [prefix,admin] of [['',true],['/customer',false]]){
+ out.push({admin,methods:['POST'],path:`${prefix}/generate-script`});
+ out.push({admin,methods:['POST'],path:`${prefix}/generate-image`});
+ out.push({admin,methods:['POST'],path:`${prefix}/generate-video`});
+ out.push({admin,methods:['POST'],path:`${prefix}/generate-video/:id/poll`});
+ out.push({admin,methods:['GET','HEAD'],path:`${prefix}/generate-video/:id`});}
+ out.push({admin:false,methods:['POST'],path:'/customer/campaigns/:campaignId/variants/:variantId/generate'});return Object.freeze(out);})();
+const routeCache=new Map();
+function compileRoute(template,caseSensitive,strict){const key=`${template}|${caseSensitive}|${strict}`;let re=routeCache.get(key);if(!re){
+ const body=template.split('/').slice(1).map(seg=>seg.startsWith(':')?'[^/]+?':seg.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('\\/');
+ re=new RegExp('^\\/'+body+(strict?'$':'\\/?$'),caseSensitive?'':'i');routeCache.set(key,re);}return re;}
 class GenerationExecutionPolicy{
  constructor({mode='legacy',quoteService=null}={}){if(!['legacy','quoted_v1'].includes(mode))throw new TypeError('Unknown generation execution policy');if(mode==='quoted_v1'&&!quoteService)throw new TypeError('Durable quote service required');this.mode=mode;this.quotes=quoteService;this.context=new AsyncLocalStorage();}
  guard(operation,jobOf=null){if(this.mode==='legacy')return operation;const policy=this;return async function(...args){const claim=policy.context.getStore();if(!claim?.active||claim.used||jobOf&&jobOf(args[0])!==claim.job_id)throw new QuoteError('DURABLE_EXECUTION_REQUIRED',503);claim.used=true;return operation.apply(this,args);};}
@@ -11,11 +23,12 @@ class GenerationExecutionPolicy{
  });}
  legacyBoundary({tokenVerifier,requireAdmin}){return async(req,res,next)=>{
   if(this.mode==='legacy')return next();
-  // Match exactly as Express routes do: case-insensitive unless the app enables 'case sensitive routing' (a case variant such as /Customer/Generate-Image reaches the same handler).
-  const path=req.app&&typeof req.app.enabled==='function'&&req.app.enabled('case sensitive routing')?req.path:req.path.toLowerCase();
-  const admin=['/generate-script','/generate-image','/generate-video'].some(p=>path===p||path.startsWith(p+'/'));
-  const customer=/^\/customer\/generate-(script|image|video)(\/|$)/.test(path)||/^\/customer\/campaigns\/[^/]+\/variants\/[^/]+\/generate\/?$/.test(path);
-  if(!admin&&!customer)return next();
+  // Intercept only what Express actually mounts: method + path templates compiled with the app's own routing settings (case-insensitive and optional trailing slash unless
+  // 'case sensitive routing' / 'strict routing' are enabled). Anything else, including unknown children such as /Generate-Script/Not-A-Real-Route, falls through to the normal 404.
+  const caseSensitive=!!(req.app&&typeof req.app.enabled==='function'&&req.app.enabled('case sensitive routing'));const strict=!!(req.app&&typeof req.app.enabled==='function'&&req.app.enabled('strict routing'));
+  const hit=LEGACY_ROUTES.find(r=>r.methods.includes(req.method)&&compileRoute(r.path,caseSensitive,strict).test(req.path));
+  if(!hit)return next();
+  const admin=hit.admin;
   const deny=()=>res.status(428).json({error:{code:'DURABLE_CONFIRMATION_REQUIRED',message:'Use a durable generation quote and explicit confirmation'}});
   if(admin)return requireAdmin(req,res,deny);
   try{await tokenVerifier.verifyAccessToken(extractBearerToken(req.header('authorization')));return deny();}

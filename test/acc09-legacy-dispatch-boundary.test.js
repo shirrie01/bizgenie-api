@@ -54,6 +54,36 @@ describe('ACC09 legacy dispatch boundary under quoted_v1', () => {
     assert.notEqual(r.status, 428);
   });
 
+  it('REQUEST-CHANGES CASES: unmounted children (any casing) are NOT intercepted and behave exactly like a nonexistent path', async () => {
+    const { app, stats } = build();
+    const control = async (method, auth, p) => { const base = /^\/customer\b/i.test(p) ? '/customer' : ''; const r = request(app)[method](base + '/definitely-not-a-route-xyz'); if (auth) r.set('authorization', 'Bearer ok'); return (await r.send({})).status; };
+    const unknown = ['/Generate-Script/Not-A-Real-Route', '/generate-script/not-a-real-route', '/Customer/Generate-Image/Not-A-Real-Route', '/customer/generate-image/x', '/generate-image/x', '/GENERATE-VIDEO/a/b/poll', '/customer/generate-video/a/b/c', '/customer/generate-script/extra', '/customer/campaigns/id/variants/id/generate/extra', '/customer/campaigns/id/variants/generate', '/Customer/Campaigns/id/Variants/id/Generated'];
+    for (const p of unknown) for (const auth of [true, false]) {
+      const r = request(app).post(p); if (auth) r.set('authorization', 'Bearer ok');
+      const res = await r.send({}); assert.notEqual(res.status, 428, p); assert.ok([401, 403, 404].includes(res.status), `${p} auth=${auth} -> ${res.status} (a mounted prefix's own admin/customer guard may answer 401/403, as for any unknown child; never 428)`);
+    }
+    assert.equal((await request(app).post('/Generate-Script/Not-A-Real-Route').set('authorization', 'Bearer ok').send({})).status, 404);
+    assert.equal((await request(app).post('/Customer/Generate-Image/Not-A-Real-Route').set('authorization', 'Bearer ok').send({})).status, 404);
+    assert.equal(stats.provider, 0);
+  });
+
+  it('only mounted methods are intercepted: mounted GET/HEAD status route and POST poll are denied, unmounted methods fall through', async () => {
+    const { app, stats } = build();
+    for (const p of ['/customer/generate-video/some-id', '/Customer/Generate-Video/SOME-ID/']) assert.equal((await request(app).get(p).set('authorization', 'Bearer ok')).status, 428, p);
+    for (const p of ['/customer/generate-video/some-id/poll', '/CUSTOMER/GENERATE-VIDEO/Some-Id/Poll/']) assert.equal((await request(app).post(p).set('authorization', 'Bearer ok').send({})).status, 428, p);
+    const ctl = (await request(app).put('/nonexistent-xyz').set('authorization', 'Bearer ok').send({})).status;
+    for (const p of ['/customer/generate-image', '/customer/generate-video/some-id', '/customer/campaigns/id/variants/id/generate']) assert.equal((await request(app).put(p).set('authorization', 'Bearer ok').send({})).status, ctl, `PUT ${p}`);
+    assert.equal((await request(app).get('/customer/generate-script').set('authorization', 'Bearer ok')).status, (await request(app).get('/nonexistent-xyz').set('authorization', 'Bearer ok')).status);
+    assert.equal(stats.provider, 0);
+  });
+
+  it('route parameters are one non-empty segment, as in Express', async () => {
+    const { app } = build();
+    assert.notEqual((await request(app).post('/customer/generate-video//poll').set('authorization', 'Bearer ok').send({})).status, 428);
+    assert.equal((await request(app).post('/customer/campaigns/a-b_c/variants/x.y/generate').set('authorization', 'Bearer ok').send({})).status, 428);
+    assert.notEqual((await request(app).post('/customer/campaigns/a/b/variants/x/generate').set('authorization', 'Bearer ok').send({})).status, 428);
+  });
+
   it('control: in legacy mode (source default) the boundary is a no-op, which is why serving mode must be verified', () => {
     assert.equal(new GenerationExecutionPolicy().mode, 'legacy');
     const mw = new GenerationExecutionPolicy().legacyBoundary({});
