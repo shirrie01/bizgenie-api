@@ -866,7 +866,7 @@ async function createProductionApp({ env = process.env, logger = console } = {})
       videoAssetStore: media.videoAssetStore,
       videoReferenceAssetLoader: media.videoReferenceAssetLoader,
       generationQuoteService: premium.generationQuoteService,
-      generationExecutionPolicy: premium.generationExecutionPolicy,
+      generationExecutionPolicy: require('./src/generation-quotes/executionPolicy').resolveServingExecutionPolicy({ env, premiumPolicy: premium.generationExecutionPolicy }),
       mediaIntakeService: premium.mediaIntakeService,
       socialPublishingService: premium.socialPublishingService,
       learningService: premium.learningService,
