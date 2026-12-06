@@ -8,7 +8,7 @@
 | 3 Retention and deletion | #337: deletion ledger, retention runs, `retention-health` | Retention period and suppression policy (founder/legal) |
 | 4 HMAC, abuse prevention, idempotent receipts | #272/#336 source and tests | Secrets are operator-provisioned |
 | 5 Invitation tooling 10 then 20 | #336/#337: recorded only, never sent; cap tested under 3-way concurrency | Founder approvals and ordering |
-| 6 Durable founder questionnaire submission | **Not found**: `git grep -i questionnaire` over src, docs, test and supabase returns nothing on #339 or #337 | Needs a scope decision before any source |
+| 6 Durable founder questionnaire submission | Partly present: #272/#336 durably store one free-text `notes` answer plus profile and consent fields in `early_access_leads` (see `test/early-access.postgres.test.js`). No structured multi-question questionnaire exists on #339 or #337 (`git grep -i questionnaire` hits only that test's sample text) | A structured questionnaire needs a founder scope/question list and consent copy before any source |
 | 7 Seven-slide demonstration fixture and consent | Preview delivery proposal only | Fixture + consent copy are founder content |
 | 8-9 Migration verification, ordering, restore | #337 rehearsal; A-03 addendum + restored-copy checklist | Target + approval |
 | 10 Review handoff | `option-b/05-CODEX-INDEPENDENT-REVIEW-PACK.md` | Codex review of #336/#337 |
