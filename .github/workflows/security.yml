@@ -1,0 +1,62 @@
+name: Security
+
+# BG-SEC01 S3. Read-only on repository contents; the CodeQL job additionally needs security-events: write to upload results to this repository.
+# No secrets, deployments, artifacts or third-party actions. CodeQL is free only for public repositories (private ones need GitHub Code Security),
+# so the codeql job is skipped automatically once the repository is private; the npm audit job needs nothing paid.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-audit:
+    name: Production dependency audit (npm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Fails on high or critical advisories in production dependencies only. Moderate findings are reported but do not block.
+      - name: npm audit (production, high+)
+        run: npm audit --omit=dev --audit-level=high
+      - name: npm audit (production, all severities, informational)
+        run: npm audit --omit=dev || true
+
+  codeql:
+    name: CodeQL (javascript-typescript, actions)
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:${{ matrix.language }}
