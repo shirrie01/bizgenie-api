@@ -169,8 +169,9 @@ assert_response admin-unauthorised 403 '{"error":"Forbidden"}' \
 assert_response admin-authorised 200 '{"status":"ok"}' \
   --header "x-admin-key: $ADMIN_KEY" \
   "$base_url/_admin/ping"
-assert_response generate-empty 400 \
-  '{"status":"failed","error":"Missing required fields","script_body":""}' \
+# BG-ACC10: the image boots with no quoted-generation flag, so the legacy generation route must be CLOSED (428), not reach validation or any provider.
+assert_response generate-legacy-closed 428 \
+  '{"error":{"code":"DURABLE_CONFIRMATION_REQUIRED","message":"Use a durable generation quote and explicit confirmation"}}' \
   --request POST \
   --header 'content-type: application/json' \
   --header "x-admin-key: $ADMIN_KEY" \
