@@ -62,4 +62,23 @@ function connectorSupportsMeasurement(dictionary, observation) {
     Array.isArray(declared.attributions) && declared.attributions.includes(observation.attribution);
 }
 
-module.exports = { metricDictionary: Object.freeze({ version: VERSION, metrics }), EVIDENCE_CLASSES, permitsEvidenceClass, connectorSupportsMeasurement };
+// Derives the connector-shaped dictionary consumed by DurableLearningService
+// ({ version, metrics[m].{ unit, attributions[] } }) from the canonical registry.
+// Only metrics that the canonical Observation contract can carry as
+// provider_verified are emitted (never the attested/engagement-only metrics),
+// units come from Observation.unit, and revenue requires one explicit currency.
+function connectorDictionary({ revenueUnit } = {}) {
+  const currencies = Observation.shape.unit.options.filter((u) => u !== 'count');
+  if (!currencies.includes(revenueUnit)) throw new TypeError('connectorDictionary requires revenueUnit of ' + currencies.join('|'));
+  const attributions = Object.freeze([...Observation.shape.attribution.options]);
+  const verifiable = Observation.shape.metric.options.filter((id) => permitsEvidenceClass(id, 'provider_verified'));
+  return Object.freeze({
+    version: VERSION,
+    metrics: Object.freeze(Object.fromEntries(verifiable.map((id) => [id, Object.freeze({
+      unit: metrics[id].unit === 'currency' ? revenueUnit : metrics[id].unit,
+      attributions,
+    })]))),
+  });
+}
+
+module.exports = { metricDictionary: Object.freeze({ version: VERSION, metrics }), EVIDENCE_CLASSES, permitsEvidenceClass, connectorSupportsMeasurement, connectorDictionary };
