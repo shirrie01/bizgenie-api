@@ -15,7 +15,14 @@ describe('ACC10 resolveServingExecutionPolicy', () => {
   });
   it('legacy is only possible by explicit opt-in outside production', () => {
     assert.equal(resolveServingExecutionPolicy({ env: { ALLOW_LEGACY_GENERATION_DISPATCH: 'true', BIZGENIE_ENVIRONMENT: 'staging' } }).mode, 'legacy');
-    assert.equal(resolveServingExecutionPolicy({ env: { ALLOW_LEGACY_GENERATION_DISPATCH: 'true' } }).mode, 'legacy');
+    for (const bad of [undefined, '', 'Staging', 'STAGING', ' staging', 'staging ', 'development', 'dev', 'test', 'local', 'prod', 'Production', 'production ', 'null', '0']) {
+      const env = { ALLOW_LEGACY_GENERATION_DISPATCH: 'true' };
+      if (bad !== undefined) env.BIZGENIE_ENVIRONMENT = bad;
+      assert.throws(() => resolveServingExecutionPolicy({ env }), TypeError, JSON.stringify(bad));
+    }
+    assert.throws(() => resolveServingExecutionPolicy({ env: { ALLOW_LEGACY_GENERATION_DISPATCH: 'true', BIZGENIE_ENVIRONMENT: 'staging', PRODUCTION_ACTIVATION_ENABLED: 'true' } }), /not allowed in production/);
+    // an unvalidated environment never changes the closed default when legacy is not requested
+    for (const e of [undefined, '', 'development', 'production']) assert.equal(resolveServingExecutionPolicy({ env: e === undefined ? {} : { BIZGENIE_ENVIRONMENT: e } }).mode, 'closed');
     assert.throws(() => resolveServingExecutionPolicy({ env: { ALLOW_LEGACY_GENERATION_DISPATCH: 'true', BIZGENIE_ENVIRONMENT: 'production' } }), /not allowed in production/);
     assert.throws(() => resolveServingExecutionPolicy({ env: { ALLOW_LEGACY_GENERATION_DISPATCH: 'true', PRODUCTION_ACTIVATION_ENABLED: 'true' } }), /not allowed in production/);
   });

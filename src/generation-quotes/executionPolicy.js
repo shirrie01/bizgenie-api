@@ -43,7 +43,8 @@ function resolveServingExecutionPolicy({env=process.env,premiumPolicy=null}={}){
  const raw=env.ALLOW_LEGACY_GENERATION_DISPATCH;
  if(raw===undefined||raw===''||raw==='false')return new GenerationExecutionPolicy({mode:'closed'});
  if(raw!=='true')throw new TypeError('ALLOW_LEGACY_GENERATION_DISPATCH must be true or false');
- if(env.BIZGENIE_ENVIRONMENT==='production'||env.PRODUCTION_ACTIVATION_ENABLED==='true')throw new TypeError('Legacy generation dispatch is not allowed in production');
+ if(env.PRODUCTION_ACTIVATION_ENABLED==='true'||env.BIZGENIE_ENVIRONMENT==='production')throw new TypeError('Legacy generation dispatch is not allowed in production');
+ if(env.BIZGENIE_ENVIRONMENT!=='staging')throw new TypeError('ALLOW_LEGACY_GENERATION_DISPATCH=true requires BIZGENIE_ENVIRONMENT=staging');
  return new GenerationExecutionPolicy({mode:'legacy'});
 }
 module.exports={GenerationExecutionPolicy,resolveServingExecutionPolicy};
