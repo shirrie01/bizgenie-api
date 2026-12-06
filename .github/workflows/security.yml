@@ -1,7 +1,8 @@
 name: Security
 
 # BG-SEC01 S3. Read-only on repository contents; the CodeQL job additionally needs security-events: write to upload results to this repository.
-# No secrets, deployments, artifacts or third-party actions. Free for public repositories.
+# No secrets, deployments, artifacts or third-party actions. CodeQL is free only for public repositories (private ones need GitHub Code Security),
+# so the codeql job is skipped automatically once the repository is private; the npm audit job needs nothing paid.
 on:
   pull_request:
   push:
@@ -38,6 +39,7 @@ jobs:
 
   codeql:
     name: CodeQL (javascript-typescript, actions)
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
