@@ -11,8 +11,10 @@ class GenerationExecutionPolicy{
  });}
  legacyBoundary({tokenVerifier,requireAdmin}){return async(req,res,next)=>{
   if(this.mode==='legacy')return next();
-  const admin=['/generate-script','/generate-image','/generate-video'].some(p=>req.path===p||req.path.startsWith(p+'/'));
-  const customer=/^\/customer\/generate-(script|image|video)(\/|$)/.test(req.path)||/^\/customer\/campaigns\/[^/]+\/variants\/[^/]+\/generate\/?$/.test(req.path);
+  // Match exactly as Express routes do: case-insensitive unless the app enables 'case sensitive routing' (a case variant such as /Customer/Generate-Image reaches the same handler).
+  const path=req.app&&typeof req.app.enabled==='function'&&req.app.enabled('case sensitive routing')?req.path:req.path.toLowerCase();
+  const admin=['/generate-script','/generate-image','/generate-video'].some(p=>path===p||path.startsWith(p+'/'));
+  const customer=/^\/customer\/generate-(script|image|video)(\/|$)/.test(path)||/^\/customer\/campaigns\/[^/]+\/variants\/[^/]+\/generate\/?$/.test(path);
   if(!admin&&!customer)return next();
   const deny=()=>res.status(428).json({error:{code:'DURABLE_CONFIRMATION_REQUIRED',message:'Use a durable generation quote and explicit confirmation'}});
   if(admin)return requireAdmin(req,res,deny);
