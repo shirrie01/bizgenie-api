@@ -1,6 +1,6 @@
 // Operator-side retention, subject deletion and staged invitation recording (BG-ACC07). Runs as bizgenie_early_access_ops.
 // Nothing here sends mail or contacts anyone; invitations are RECORDED only. Dry-run is the default for destructive actions.
-const { randomUUID } = require("node:crypto");
+const { randomUUID, randomBytes, createHash } = require("node:crypto");
 const APPROVAL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/[0-9]+#issuecomment-[0-9]+$/;
 const BATCH = 500;
 
@@ -96,4 +96,31 @@ async function signupSummary(pool, { now = new Date(), target = 350 } = {}) {
   const m = (await pool.query(`SELECT count(DISTINCT lead_id)::int marketing_consented FROM public.early_access_receipts WHERE marketing_consent`)).rows[0];
   return { ...r, ...m, target, remaining_to_target: Math.max(0, target - r.unexpired) };
 }
-module.exports = { signupSummary, retentionHealth, requestDeletion, executeDeletion, purgeExpired, proposeInvitations, recordStageApproval, setInvitationStatus, APPROVAL };
+// Invitation redemption (BG-ACC11). The token is returned ONCE to the operator for out-of-band delivery; only its SHA-256 is stored. Nothing is sent here.
+// ttlHours has no default (a founder decision) and is bounded 1..720. One token per invitation; rotation is deliberately unsupported until decided.
+const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+const hashToken = (token) => createHash("sha256").update(token, "utf8").digest();
+async function issueInvitationToken(pool, { invitationId, ttlHours, now = new Date() }) {
+  if (!Number.isInteger(ttlHours) || ttlHours < 1 || ttlHours > 720) throw new Error("ttlHours must be an explicit integer from 1 to 720");
+  const token = randomBytes(32).toString("base64url");
+  const expires = new Date(now.getTime() + ttlHours * 3600000);
+  await pool.query("INSERT INTO public.early_access_invitation_tokens (invitation_id, token_hash, issued_at, expires_at) VALUES ($1,$2,$3,$4)", [invitationId, hashToken(token), now, expires]);
+  return { token, expires_at: expires.toISOString() };
+}
+// Atomic single-use redemption. Unknown, malformed, expired, replayed, or withdrawn/declined all return the same null (no oracle). Returns no personal data.
+async function redeemInvitationToken(pool, { token, now = new Date() }) {
+  if (typeof token !== "string" || !TOKEN_RE.test(token)) return null;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const hit = (await client.query(`SELECT t.invitation_id FROM public.early_access_invitation_tokens t JOIN public.early_access_invitations i ON i.id = t.invitation_id
+      WHERE t.token_hash = $1 AND t.redeemed_at IS NULL AND t.expires_at > $2 AND t.issued_at <= $2 AND i.status IN ('approved','sent') FOR UPDATE OF t, i`, [hashToken(token), now])).rows[0];
+    if (!hit) { await client.query("ROLLBACK"); return null; }
+    await client.query("UPDATE public.early_access_invitation_tokens SET redeemed_at = $2 WHERE invitation_id = $1", [hit.invitation_id, now]);
+    await client.query("UPDATE public.early_access_invitations SET status = 'accepted', status_updated_at = $2 WHERE id = $1", [hit.invitation_id, now]);
+    await client.query("COMMIT");
+    return { invitation_id: hit.invitation_id };
+  } catch (e) { try { await client.query("ROLLBACK"); } catch {} throw e; } finally { client.release(); }
+}
+
+module.exports = { issueInvitationToken, redeemInvitationToken, signupSummary, retentionHealth, requestDeletion, executeDeletion, purgeExpired, proposeInvitations, recordStageApproval, setInvitationStatus, APPROVAL };
