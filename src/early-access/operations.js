@@ -34,19 +34,29 @@ async function requestDeletion(pool, { workEmail, verifiedBy, verificationRef, n
   return { requested: true, request_id: id };
 }
 async function executeDeletion(pool, { requestId, execute = false, now = new Date() }) {
-  const req = (await pool.query("SELECT id, lead_id, executed_at FROM public.early_access_deletion_requests WHERE id = $1", [requestId])).rows[0];
-  if (!req) throw new Error("deletion request not found");
-  if (req.executed_at) return { dry_run: false, already_executed: true };
-  const r = (await pool.query("SELECT (SELECT count(*)::int FROM public.early_access_receipts WHERE lead_id = $1) receipts, (SELECT count(*)::int FROM public.early_access_invitations WHERE lead_id = $1) invitations", [req.lead_id])).rows[0];
-  if (!execute) return { dry_run: true, receipts: r.receipts, invitations: r.invitations };
+  // One transaction: the request row is locked BEFORE any state is read, so overlapping callers serialise and the loser sees the committed result.
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query("DELETE FROM public.early_access_leads WHERE id = $1", [req.lead_id]);
-    await client.query("UPDATE public.early_access_deletion_requests SET executed_at = $2, receipts_deleted = $3, invitations_deleted = $4 WHERE id = $1 AND executed_at IS NULL", [requestId, now, r.receipts, r.invitations]);
+    const req = (await client.query("SELECT id, lead_id, executed_at FROM public.early_access_deletion_requests WHERE id = $1 FOR UPDATE", [requestId])).rows[0];
+    if (!req) throw new Error("deletion request not found");
+    if (req.executed_at) { await client.query("ROLLBACK"); return { dry_run: false, already_executed: true }; }
+    // Every capture upserts the lead before adding its receipt, so a brief SHARE ROW EXCLUSIVE lock on leads (allowed by the ops DELETE privilege, no new grant)
+    // waits for in-flight captures and holds new ones off: the counts below are exact and no receipt can slip in before the delete.
+    await client.query("LOCK TABLE public.early_access_leads IN SHARE ROW EXCLUSIVE MODE");
+    const lead = await client.query("SELECT id FROM public.early_access_leads WHERE id = $1", [req.lead_id]);
+    const r = (await client.query("SELECT (SELECT count(*)::int FROM public.early_access_receipts WHERE lead_id = $1) receipts, (SELECT count(*)::int FROM public.early_access_invitations WHERE lead_id = $1) invitations", [req.lead_id])).rows[0];
+    if (!execute) { await client.query("ROLLBACK"); return { dry_run: true, receipts: r.receipts, invitations: r.invitations }; }
+    if (lead.rowCount !== 1) throw new Error("lead no longer exists; deletion cannot be evidenced and is left unexecuted for operator review");
+    const del = await client.query("DELETE FROM public.early_access_leads WHERE id = $1", [req.lead_id]);
+    if (del.rowCount !== 1) throw new Error("deletion affected an unexpected number of leads");
+    const left = (await client.query("SELECT (SELECT count(*)::int FROM public.early_access_receipts WHERE lead_id = $1) + (SELECT count(*)::int FROM public.early_access_invitations WHERE lead_id = $1) n", [req.lead_id])).rows[0].n;
+    if (left !== 0) throw new Error("dependent rows remain after deletion");
+    const upd = await client.query("UPDATE public.early_access_deletion_requests SET executed_at = $2, receipts_deleted = $3, invitations_deleted = $4 WHERE id = $1 AND executed_at IS NULL", [requestId, now, r.receipts, r.invitations]);
+    if (upd.rowCount !== 1) throw new Error("deletion evidence was not recorded");
     await client.query("COMMIT");
+    return { dry_run: false, deleted: true, receipts_deleted: r.receipts, invitations_deleted: r.invitations };
   } catch (e) { try { await client.query("ROLLBACK"); } catch {} throw e; } finally { client.release(); }
-  return { dry_run: false, deleted: true, receipts_deleted: r.receipts, invitations_deleted: r.invitations };
 }
 
 // Retention health: exits non-zero in the CLI when expired personal data is still held beyond a lag or no purge run has been recorded recently. Counts only.
