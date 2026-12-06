@@ -76,4 +76,34 @@ test("executeDeletion: overlapping calls, replay, absent request, dependency cou
     assert.deepEqual(await pending, { dry_run: false, deleted: true, receipts_deleted: 2, invitations_deleted: 0 });
   } finally { try { await cap.query("ROLLBACK"); } catch {} try { await cap.query("reset role"); } finally { cap.release(); } }
   assert.equal((await pool.query("select count(*)::int n from public.early_access_receipts where lead_id=$1", [l4])).rows[0].n, 0);
+
+  // an authorised invitation writer racing the deletion between the dependent count and the lead delete (Codex #348 finding)
+  const counted = (dbPool, hook) => ({ query: dbPool.query, connect: async () => { const c = await dbPool.connect(); const q = c.query.bind(c); c.query = async (...a) => { const r = await q(...a); if (typeof a[0] === "string" && a[0].includes("receipts, (SELECT count")) await hook(); return r; }; return c; } });
+  const lateInsert = (leadId) => { const p = (async () => { const c = await pool.connect(); try { await c.query(`set role ${OPS_ROLE}`); return await c.query("insert into public.early_access_invitations(id,lead_id,stage,status,selected_at,status_updated_at) values($1,$2,1,'selected',$3,$3)", [randomUUID(), leadId, now]); } finally { try { await c.query("reset role"); } finally { c.release(); } } })(); p.catch(() => {}); return p; };
+  const l5 = await lead(5, 1); const r5 = await request(5);
+  let late;
+  const out5 = await ops.executeDeletion(counted(opsPool, async () => { late = lateInsert(l5); await new Promise((r) => setTimeout(r, 400)); }), { requestId: r5, execute: true, now });
+  assert.deepEqual(out5, { dry_run: false, deleted: true, receipts_deleted: 1, invitations_deleted: 0 });
+  await assert.rejects(late, /foreign key|violates/, "the late invitation must fail its foreign key, not be cascaded away unaudited");
+  assert.equal((await pool.query("select count(*)::int n from public.early_access_invitations where lead_id=$1", [l5])).rows[0].n, 0);
+
+  // an invitation committed first is counted and deleted exactly
+  const l6 = await lead(6, 1); const r6 = await request(6);
+  await lateInsert(l6);
+  assert.deepEqual(await ops.executeDeletion(opsPool, { requestId: r6, execute: true, now }), { dry_run: false, deleted: true, receipts_deleted: 1, invitations_deleted: 1 });
+
+  // invitation writers in flight while overlapping deletions run: no deadlock, one winner, every accounted invitation matches what was deleted
+  const l7 = await lead(7, 2); const r7 = await request(7);
+  const writers = Array.from({ length: 4 }, () => lateInsert(l7));
+  const dels = Array.from({ length: 4 }, () => ops.executeDeletion(opsPool, { requestId: r7, execute: true, now }));
+  const settled = await Promise.allSettled([...writers, ...dels]);
+  assert.equal(settled.slice(4).every((x) => x.status === "fulfilled"), true, JSON.stringify(settled.slice(4)));
+  const won = settled.slice(4).map((x) => x.value).filter((v) => v.deleted);
+  assert.equal(won.length, 1);
+  const okWriters = settled.slice(0, 4).filter((x) => x.status === "fulfilled").length; // the unique lead_id constraint admits at most one invitation per lead
+  assert.ok(okWriters <= 1);
+  assert.ok([0, 1].includes(won[0].invitations_deleted) && won[0].invitations_deleted <= okWriters + 0, "reported invitations are bounded by successful writers");
+  assert.equal((await pool.query("select count(*)::int n from public.early_access_invitations where lead_id=$1", [l7])).rows[0].n, 0);
+  const ev7 = (await pool.query("select invitations_deleted from public.early_access_deletion_requests where id=$1", [r7])).rows[0];
+  assert.equal(ev7.invitations_deleted, won[0].invitations_deleted);
 });

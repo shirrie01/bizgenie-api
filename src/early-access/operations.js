@@ -41,9 +41,11 @@ async function executeDeletion(pool, { requestId, execute = false, now = new Dat
     const req = (await client.query("SELECT id, lead_id, executed_at FROM public.early_access_deletion_requests WHERE id = $1 FOR UPDATE", [requestId])).rows[0];
     if (!req) throw new Error("deletion request not found");
     if (req.executed_at) { await client.query("ROLLBACK"); return { dry_run: false, already_executed: true }; }
-    // Every capture upserts the lead before adding its receipt, so a brief SHARE ROW EXCLUSIVE lock on leads (allowed by the ops DELETE privilege, no new grant)
-    // waits for in-flight captures and holds new ones off: the counts below are exact and no receipt can slip in before the delete.
-    await client.query("LOCK TABLE public.early_access_leads IN SHARE ROW EXCLUSIVE MODE");
+    // EXCLUSIVE (not SHARE ROW EXCLUSIVE): an invitation or receipt insert only takes ROW SHARE on leads through its foreign-key check, which a SHARE ROW EXCLUSIVE
+    // lock does not block. EXCLUSIVE waits for in-flight capture/invitation writers and holds new ones off until commit, so the counts below are exact and a late
+    // dependent fails its foreign key instead of being cascaded away unaudited. Plain reads continue. Allowed by the ops DELETE privilege; no new grant.
+    // Lock order is request row -> leads table; no other path takes the leads table lock first, and the invitation guard's advisory lock is never requested here.
+    await client.query("LOCK TABLE public.early_access_leads IN EXCLUSIVE MODE");
     const lead = await client.query("SELECT id FROM public.early_access_leads WHERE id = $1", [req.lead_id]);
     const r = (await client.query("SELECT (SELECT count(*)::int FROM public.early_access_receipts WHERE lead_id = $1) receipts, (SELECT count(*)::int FROM public.early_access_invitations WHERE lead_id = $1) invitations", [req.lead_id])).rows[0];
     if (!execute) { await client.query("ROLLBACK"); return { dry_run: true, receipts: r.receipts, invitations: r.invitations }; }
